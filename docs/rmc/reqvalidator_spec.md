@@ -50,14 +50,20 @@ multiple (`MAP_ADDR_W >= 12`, always true for DRAM). Therefore:
 > the whole burst is in range — no end-vs-range compare needed.
 
 So the range half is free (`c_range`), and the only arithmetic is the **intra-page** span, which is
-**≤ 12 bits**:
+**≤ 13 bits**:
 ```
-span_bytes = (req_len + 1) << req_size            // bounded < 4096 for a legal burst
-span_end   = {1'b0, req_addr[11:0]} + span_bytes  // 13-bit add; bit 12 = page cross
-c_4kb      = ~span_end[12]                         // 0 => stayed in page
+span_bytes = (req_len + 1) << req_size                 // burst byte span (<= 4096 for a legal burst)
+last_off   = {1'b0, req_addr[11:0]} + span_bytes - 1   // LAST byte offset in the page (13-bit)
+c_4kb      = ~last_off[12]                              // 0 => last byte still in the 4KB page
 ```
-A 12→13-bit add (~4 levels) is the deepest path. `span_bytes` is a variable shift of `req_len+1` by
-`req_size` (both small) — a few levels in parallel with the rest.
+**Use the LAST byte (`-1`), not `end = base + span`.** This is the fill-case fix: a burst that fills
+the page exactly (offset 0, span 4096 → last byte 4095, legal) must pass. `base + span = 4096` sets
+bit 12 and would falsely reject it; `base + span - 1 = 4095` does not. The off-by-one only bites
+boundary-filling / full-page bursts, so it is easy to miss in casual tests.
+
+A 13-bit add (~4 levels) is the deepest path. `span_bytes` is a variable shift of `req_len+1` by
+`req_size` (both small), computed in parallel with the rest. The `-1` can fold into the span
+(`span_bytes - 1`) so it is not an extra serial subtract.
 
 Net: the whole validator is `OR-reduce ‖ 3-bit cmp ‖ 2-bit cmp ‖ (shift→13-bit add)` → one AND.
 No sequential dependency, ≤ ~6 levels.
@@ -65,6 +71,11 @@ No sequential dependency, ≤ ~6 levels.
 ## Params / assumptions
 - `MAP_ADDR_W >= 12` (range is 4 KB-aligned) — holds for any real DRAM map. If ever violated, `c_4kb`
   must widen to a real end-vs-range compare (documented fallback, not expected).
+- **pow2 capacity:** `c_range = high-bits-zero` assumes the mapped space is `2^MAP_ADDR_W`. True here
+  (DDR5 geometry all pow2 → `2^DADDR_W`). A non-pow2 capacity would need a real `addr < CAP` compare
+  AND would break the base-in-range ⇒ page-in-range fold near the top — flag if the config changes.
+- The addrmap scramble (low bits → ch/rank/bg) does NOT affect validation: it runs on the raw AXI
+  address pre-map, and the map is a bijection onto valid coords, so raw-in-range ⇒ valid coord.
 - `SIZE_MAX = $clog2(AXI_DATA_BYTES)`, `AXI_BURST_INCR = 2'b01` — add to `rmc_cfg_pkg` if not present.
 - Relies on masters honoring the 4 KB rule for the *folding*; `c_4kb` still **validates** it, so a
   violating burst is tagged err rather than mis-served.
