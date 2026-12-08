@@ -1,0 +1,38 @@
+# --- flow run outputs (keep the dir READMEs + .gitkeep) ---
+/workspace/*
+/dbs/*
+/reports/*
+/export/*
+!**/README
+!**/README.md
+!**/.gitkeep
+
+# --- Cadence / sim tool droppings ---
+*.log
+*.log.*
+*.cmd
+*.diag
+*.history
+*.rc.*
+.simvision/
+.cadence/
+INCA_libs/
+xcelium.d/
+xrun.key
+waves.shm/
+*.vcd
+*.fsdb
+*.shm/
+fv_cmd*
+genus_*/
+innovus_*/
+
+# --- formal (sby/yosys work dirs) ---
+fv/**/work/
+fv/**/*.sby.d/
+fv/**/*.jou
+
+# --- editor / os ---
+*.swp
+*~
+.DS_Store
