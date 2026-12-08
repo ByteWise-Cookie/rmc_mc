@@ -55,7 +55,7 @@ package rmc_cfg_pkg;
   parameter int BG_W         = (N_BG          > 1) ? $clog2(N_BG)          : 1;
   parameter int BANK_W       = (N_BANK        > 1) ? $clog2(N_BANK)        : 1; // full {bg,bank}
   parameter int BANK_PER_BG_W= (N_BANK_PER_BG > 1) ? $clog2(N_BANK_PER_BG) : 1; // bank within a BG
-  parameter int BANKID_W     = RANK_W + BANK_W; // {rank,bg,bank} — per-channel pool keeps rank as a field
+  parameter int BANKID_W     = BANK_W;          // {bg,bank} — per-rank pool, rank stripped (consumed by the rank demux)
 
   // canonical DRAM-coord width {rank, bg, bank_in_bg, row, col}
   parameter int DADDR_W = RANK_W + BG_W + BANK_PER_BG_W + ROW_W + COL_W;
@@ -94,7 +94,7 @@ package rmc_cfg_pkg;
   parameter int PKTS_PER_RANK = MAX_REQ_PKTS / (N_CH * N_RANKS);    // 16
   parameter int P_MAX         = 4;                      // packets/bank (CSR-knob down to 2)
   parameter int BANKS_USED    = PKTS_PER_RANK / P_MAX;  // 4 banks (in 4 different BGs)
-  parameter int N_LIVE_BANKS  = BANKS_USED * N_RANKS;   // 8 — per-channel page table size (both ranks)
+  parameter int N_LIVE_BANKS  = BANKS_USED;             // 4 — per-rank page table size (one rank per pool)
   parameter int BG_LO_W       = (BANKS_USED > 1) ? $clog2(BANKS_USED) : 1; // BGs rotated
   parameter int BG_HI_W       = BG_W - BG_LO_W;         // remaining BG bits (which BG set)
   parameter int COL_LO_W      = (P_MAX > 1) ? $clog2(P_MAX) : 1;    // row-hit revisit bits
@@ -164,12 +164,13 @@ package rmc_cfg_pkg;
   parameter int BW_DELAY_LINES = (lrt_nck(DDR_GEN) + tccd_s_nck(DDR_GEN) - 1) / tccd_s_nck(DDR_GEN);
   parameter int LINE_BUDGET    = REFRESH_LINES + BW_DELAY_LINES; // per-channel line-holding depth
 
-  // req_cam scheduler pool depth, per direction PER CHANNEL (redesign; replaces packet_tcam DEPTH +
-  // per-bank cas_fifo/row_miss + the per-rank split). One pool holds BOTH ranks (rank is a field):
-  // the two ranks share the channel bus, so size to the per-channel BDP + one row-hit train PER RANK
-  // (rank-overlap headroom). Refresh is NOT charged here (hidden by REFsb + any-ready). Non-pow2 OK
-  // (free-list alloc, no wrap pointer). See docs/sizing.md + docs/req_cam_sched_spec.md.
-  parameter int CFG_REQ_CAM_DEPTH = BW_DELAY_LINES + N_RANKS * P_MAX;  // DDR5: 20+2*4=28  DDR4: 22+8=30
+  // req_cam scheduler pool depth, per direction PER RANK (redesign; replaces packet_tcam DEPTH +
+  // per-bank cas_fifo/row_miss). One pool per rank (2 cams/rank = rd+wr): size to the per-rank BDP +
+  // one row-hit train. BDP is per-rank (each rank pool sees only its own in-flight lines), so the
+  // N_RANKS factor is NOT applied here (it double-counted BDP). Refresh is NOT charged here (hidden
+  // by REFsb + any-ready). Non-pow2 OK (free-list alloc, no wrap pointer). See docs/sizing.md +
+  // docs/req_cam_sched_spec.md.
+  parameter int CFG_REQ_CAM_DEPTH = BW_DELAY_LINES + P_MAX;  // DDR5: 20+4=24  DDR4: 22+4=26
 
   // data SRAM slots per channel. N_WDB/N_RDB = LINE_BUDGET so neither the BDP nor a tRFC backlog
   // backpressures the client. Not forced pow2 (frptr wraps modulo N_SLOTS); kept exact.
