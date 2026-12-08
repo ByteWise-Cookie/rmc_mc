@@ -193,15 +193,16 @@ package rmc_cfg_pkg;
   // between requests. Decoupling constant, gen-independent.
   parameter int CFG_W_DATA_FIFO_DEPTH = 8;
 
-  // CDC async FIFOs at the CIF<->MC boundary (per channel, per direction, request + completion).
-  // Boundary not yet instantiated (rank demux + FIFO stubbed); the knob lives here. Depth = BDP
-  // in packets + synchroniser/pointer slack, rounded up to pow2 (Gray-pointer wrap needs pow2).
+  // CDC async FIFOs at the AXI INGRESS (aclk->mclk), one per AXI channel. This is the ONLY clock
+  // crossing: CIF and MC are both on mclk, so there is NO CIF<->MC CDC. Not yet instantiated (the
+  // AXI-ingress buffer is a separate block); the knob lives here. Depth = outstanding + synchroniser/
+  // pointer slack, rounded up to pow2 (Gray-pointer wrap needs pow2).
   parameter int ASYNC_CDC_SLACK       = 2*2 + 2; // 2 SYNC_STAGES each way + Gray pointer latency
   parameter int CFG_ASYNC_REQ_DEPTH   = 1 << $clog2(BW_DELAY_LINES + ASYNC_CDC_SLACK); // = 32
   parameter int CFG_ASYNC_CMPL_DEPTH  = CFG_ASYNC_REQ_DEPTH;                            // = 32
 
   // derived tag/slot widths (single source for CIF and MC; keeps the packet slot/rob_idx fields
-  // consistent across the CIF<->MC boundary when it is wired).
+  // consistent across the CIF->MC handoff — same clock, a plain synchronous interface, no CDC).
   parameter int CFG_ROB_IDX_W = (CFG_ROB_DEPTH > 1) ? $clog2(CFG_ROB_DEPTH) : 1; // = 6
   parameter int CFG_WD_SLOT_W = (CFG_N_WDB > 1) ? $clog2(CFG_N_WDB) : 1;         // = 8
   parameter int CFG_RD_SLOT_W = (CFG_N_RDB > 1) ? $clog2(CFG_N_RDB) : 1;         // = 8

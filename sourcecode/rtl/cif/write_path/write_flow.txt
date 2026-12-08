@@ -43,16 +43,16 @@ legend:  [block]   --{sig}-->  dataflow / handshake   (ch) = per channel
          {stage_valid} (accum) ----'     |      |      `--{wr_en}--> [ch_sel_en_mux]  {valid0,   {wr_en0,
          {ch0_wr_ptr & ready}            |      |                          |           valid1}    wr_en1}
          {ch1_wr_ptr & ready} (frptr) ---'      |                          |             |          |
-         {ready0, ready1} (async_fifo) ---------'                          v             v          v
-                                                               [sram0_we][sram1_we]  [async_fifo_0] [async_fifo_1]
-         back-edges:  take --> burst_acummulator                                          |
-                      wr_en -> ch_sel_en_mux -> WD_SRAM we                   {ready0, ready1} back to pkt unit
+         {ready0, ready1} (mc cmd if) ----------'                          v             v          v
+                                                               [sram0_we][sram1_we]  [mc_cmd_if_0]  [mc_cmd_if_1]
+         back-edges:  take --> burst_acummulator                                          |          (single clk,
+                      wr_en -> ch_sel_en_mux -> WD_SRAM we                   {ready0, ready1} back    no CDC)
 
 
 === COMMIT  (ch-gated, one strobe) ===
 
   commit[ch] = stage_valid & {ch_wr_ptr & ready} & ready[ch]
-     => wr_en[ch] (WD_SRAM we) , valid[ch] -> async_fifo , inc++ selected_ptr[ch] , take (clear stage)
+     => wr_en[ch] (WD_SRAM we) , valid[ch] -> mc cmd if (single clk, no CDC) , inc++ selected_ptr[ch] , take (clear stage)
 
   packet staging = data staging: pkt_capture is the stage reg (mirrors burst_acummulator's
   stage_valid), but its valid is channel-gated through ch_sel_en_mux -> {valid0, valid1}.
