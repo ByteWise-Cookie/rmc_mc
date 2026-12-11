@@ -1,0 +1,150 @@
+// rmc_mc_req_cam.sv
+// Per-rank, per-direction request CAM + scheduler front (the "tcam"). One instance per direction
+// per rank: 2 per rank (read + write), complement-paired (each exports its entries to the other for
+// the cross-direction hazard search). Rank is stripped upstream by the rank mux, so this cam holds
+// ONE rank's packets of ONE direction.
+//
+// What it does (spec: docs/req_cam_sched_spec.md):
+//   - intake a packet from the rank mux + per-rank skid; decode bank_id {bg,bank} here
+//   - store the line, ts, and payload (rob_idx + data-SRAM slot)
+//   - every cycle: cross-direction hazard search over the complement cam (ts-mask, §2.3)
+//   - every cycle: readiness (page_hit + scoreboard can_* + ~hazard + ~maint, §2.4)
+//   - age matrix picks the oldest-ready row-hit (CAS) and oldest-ready row-miss (ACT), §2.5
+//   - exports those two candidates + bank_id to the sched; drains on the sched's issue
+//
+// SKELETON: ports + storage + stubbed outputs only. No logic yet (hazard / readiness / matrix /
+// issue bodies are TODO, tagged by spec section). Outputs are tied to defaults so it elaborates.
+
+module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
+  parameter bit DIR_IS_WRITE = 1'b0,                 // 0 = read cam, 1 = write cam (complement of each other)
+  parameter int DEPTH        = CFG_REQ_CAM_DEPTH,    // 24 (DDR5) / 26 (DDR4), per-rank pool
+  parameter int TS_W         = 12,                   // gc arrival-timestamp width; must cover max accept->issue
+                                                     // residency for wrap-safe compare (spec §6b) — move to pkg once pinned
+
+  // derived (localparam: never passed in)
+  localparam int PTR_W    = (DEPTH > 1) ? $clog2(DEPTH) : 1,
+  localparam int LINE_W   = BG_W + BANK_PER_BG_W + ROW_W + COL_W,   // hazard-searched line {bg,ba,row,col}, rank implied
+  localparam int COL_LSB  = 0,
+  localparam int ROB_IDX_W= CFG_ROB_IDX_W,
+  localparam int SLOT_W   = CFG_SLOT_W,
+  localparam int META_W   = ROB_IDX_W + SLOT_W,                     // payload: {rob_idx, slot}
+  localparam int NLB      = N_LIVE_BANKS                            // 4 live banks, this rank
+)(
+  // clock / reset (single core clock, mclk)
+  input  logic                         mclk,
+  input  logic                         mrstn,
+
+  // ingress — from this rank's rank-mux + post-mux skid (this direction)
+  input  logic                         skid_cam_valid,
+  output logic                         cam_skid_ready,
+  input  logic [LINE_W-1:0]            skid_cam_line,      // DRAM line {bg,ba,row,col}, rank already stripped by the mux
+  input  logic [BANKID_W-1:0]          skid_cam_bank_id,   // {bg,bank} — or decode here from line (see note)
+  input  logic [ROB_IDX_W-1:0]         skid_cam_rob_idx,
+  input  logic [SLOT_W-1:0]            skid_cam_slot,      // data-SRAM slot (RD for read cam, WD for write cam)
+  input  logic [TS_W-1:0]              skid_cam_ts,        // gc stamped at the mclk accept stage
+
+  // complement cam (other direction, same rank) — cross-direction hazard, paired export/import
+  output logic [DEPTH-1:0]             cam_cmpl_valid,
+  output logic [DEPTH-1:0][BANKID_W-1:0] cam_cmpl_bank_id,
+  output logic [DEPTH-1:0][LINE_W-1:0] cam_cmpl_line,
+  output logic [DEPTH-1:0][TS_W-1:0]   cam_cmpl_ts,
+  input  logic [DEPTH-1:0]             cmpl_cam_valid,
+  input  logic [DEPTH-1:0][BANKID_W-1:0] cmpl_cam_bank_id,
+  input  logic [DEPTH-1:0][LINE_W-1:0] cmpl_cam_line,
+  input  logic [DEPTH-1:0][TS_W-1:0]   cmpl_cam_ts,
+
+  // scoreboards (this rank) — readiness timing. PROVISIONAL: room-only vs +timing still open (spec §6);
+  // leave the interface, revisit whether it changes.
+  input  logic [NLB-1:0]               sb_cam_can_act,
+  input  logic [NLB-1:0]               sb_cam_can_cas,     // cas = rd for a read cam, wr for a write cam
+  input  logic [NLB-1:0]               bgsb_cam_can_act,
+  input  logic [NLB-1:0]               bgsb_cam_can_cas,
+  input  logic [NLB-1:0]               rsb_cam_can_act,
+  input  logic [NLB-1:0]               rsb_cam_can_cas,
+
+  // page table / open-row feedback (from this rank's sched). PRE is asserted by the bank FSM and the
+  // sched picks it; here the cam only consumes open_row_valid + the ACT broadcast that sets page_hit.
+  input  logic [NLB-1:0][ROW_W-1:0]    sched_cam_open_row,
+  input  logic [NLB-1:0]               sched_cam_open_row_valid,
+  input  logic                         sched_cam_act_bcast_valid,   // an ACT issued this cycle (set page_hit)
+  input  logic [BANKID_W-1:0]          sched_cam_act_bcast_bank,
+  input  logic [ROW_W-1:0]             sched_cam_act_bcast_row,
+
+  // maintenance gate (this rank): a bank refreshing/precharging is not pickable
+  input  logic [NLB-1:0]               maint_cam_bank_pending,
+
+  // candidates out -> sched; issue in <- sched
+  output logic [DEPTH-1:0]             cam_sched_cas_ready,   // row-hit, eligible this cycle
+  output logic [DEPTH-1:0]             cam_sched_act_ready,   // row-miss, eligible this cycle
+  output logic [DEPTH-1:0]             cam_sched_win_cas,     // one-hot: OLDEST ready row-hit (CAS)
+  output logic [DEPTH-1:0]             cam_sched_win_act,     // one-hot: OLDEST ready row-miss (ACT)
+  output logic [DEPTH-1:0][BANKID_W-1:0] cam_sched_bank_id,   // decoded bank per entry
+  input  logic                         sched_cam_issue_fire,
+  input  logic [PTR_W-1:0]             sched_cam_issue_ptr,
+
+  // payload out, read on issue (the picked entry)
+  output logic [ROB_IDX_W-1:0]         cam_sched_issue_rob_idx,
+  output logic [SLOT_W-1:0]            cam_sched_issue_slot,
+  output logic [COL_W-1:0]             cam_sched_issue_col,
+  output logic [ROW_W-1:0]             cam_sched_issue_row,   // for an ACT pick
+
+  // status
+  output logic                         cam_full,
+  output logic                         cam_idle
+);
+
+  // storage (flops: CAM core + payload)
+  logic [DEPTH-1:0]                 valid_q;
+  logic [DEPTH-1:0][LINE_W-1:0]     line_q;      // phy_cam: {bg,ba,row,col}
+  logic [DEPTH-1:0][BANKID_W-1:0]   bank_id_q;   // {bg,bank}, decoded at intake
+  logic [DEPTH-1:0][TS_W-1:0]       ts_q;
+  logic [DEPTH-1:0][META_W-1:0]     meta_q;      // {rob_idx, slot}
+  logic [DEPTH-1:0]                 page_hit_set_q;
+
+  // age matrix: older_q[i][j] = entry i is older than entry j (antisymmetric)
+  logic [DEPTH-1:0][DEPTH-1:0]      older_q;
+
+  // intake: free-slot select + bank decode (spec §2.0 / §2.2)
+  // TODO: free_sel = lowest free slot; on s0_fire write {line, ts, meta} into free_sel and decode
+  //       bank_id {bg,bank} from the line here. cam_skid_ready = ~full (plus the 1-deep S0 skid).
+
+  // cross-direction hazard: live ts-mask over the complement cam (spec §2.3)
+  // TODO: cross_haz[i] = OR_j ( cmpl valid & same-line (bank_id+line) & ts_older(cmpl_ts[j], ts[i]) ).
+  //       NOTE (open, user to confirm): how the hazard interacts with cas_ready/act_ready reporting
+  //       (does a hazarded entry still show hit/miss, or is it masked out of the candidate set?). Left
+  //       undecided on purpose — flag only.
+
+  // page_hit: ACT-broadcast set + live open_row_valid gate (spec §2.4)
+  // TODO: set page_hit_set_q[i] on an ACT broadcast matching {bank_id,row} (col masked) or at intake
+  //       vs CURRENT open_row; page_hit[i] = page_hit_set_q[i] & open_row_valid[bank_of(i)].
+
+  // readiness: page_hit & can_* (3 scoreboards) & ~hazard & ~maint (spec §2.4)
+  // TODO: bank_can_cas[i]/bank_can_act[i] = AND of sb_/bgsb_/rsb_ for this entry's bank; combine with
+  //       page_hit + ~cross_haz + ~maint into cas_ready / act_ready.
+
+  // age matrix pick: oldest-ready CAS + oldest-ready ACT (spec §2.5)
+  // TODO: win_cas[i] = cas_ready[i] & ~|(cas_ready & older_q[i]); same for win_act over act_ready.
+  //       Maintain older_q on intake (new entry younger than all valid) and on issue (slot freed).
+
+  // issue: sched pops sched_cam_issue_ptr -> clear valid, free slot, read payload (spec §2.6)
+  // TODO: on issue_fire clear valid_q[issue_ptr], recycle the slot, drive the payload outputs.
+
+  // STUB outputs (skeleton: tie to defaults so it elaborates; replaced by the logic above)
+  assign cam_skid_ready          = 1'b0;
+  assign cam_cmpl_valid          = valid_q;
+  assign cam_cmpl_bank_id        = bank_id_q;
+  assign cam_cmpl_line           = line_q;
+  assign cam_cmpl_ts             = ts_q;
+  assign cam_sched_cas_ready     = '0;
+  assign cam_sched_act_ready     = '0;
+  assign cam_sched_win_cas       = '0;
+  assign cam_sched_win_act       = '0;
+  assign cam_sched_bank_id       = bank_id_q;
+  assign cam_sched_issue_rob_idx = '0;
+  assign cam_sched_issue_slot    = '0;
+  assign cam_sched_issue_col     = '0;
+  assign cam_sched_issue_row     = '0;
+  assign cam_full                = &valid_q;
+  assign cam_idle                = ~|valid_q;
+
+endmodule : rmc_mc_req_cam
