@@ -23,12 +23,13 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
 
   // derived (localparam: never passed in)
   localparam int PTR_W    = (DEPTH > 1) ? $clog2(DEPTH) : 1,
-  localparam int LINE_W   = BG_W + BANK_PER_BG_W + ROW_W + COL_W,   // hazard-searched line {bg,ba,row,col}, rank implied
+  localparam int LINE_W   = BG_W + BANK_PER_BG_W + ROW_W + COL_W,   // line {bg,ba,row,col}; col = column addr only (6b byte offset cleared, lives at CIF), rank implied by instance
   localparam int COL_LSB  = 0,
   localparam int ROB_IDX_W= CFG_ROB_IDX_W,
   localparam int SLOT_W   = CFG_SLOT_W,
   localparam int META_W   = ROB_IDX_W + SLOT_W,                     // payload: {rob_idx, slot}
-  localparam int NLB      = N_LIVE_BANKS                            // 4 live banks, this rank
+  localparam int NBANK    = N_BANK,                                 // 32 banks/rank — page table + per-bank scoreboard; bank_id (5b) maps ANY of 32 (CSR addr map decides the spread), never bounded to a subset
+  localparam int NBG      = N_BG                                    // 8 bank-groups/rank — per-BG scoreboard
 )(
   // clock / reset (single core clock, mclk)
   input  logic                         mclk,
@@ -43,7 +44,8 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
   input  logic [SLOT_W-1:0]            skid_cam_slot,      // data-SRAM slot (RD for read cam, WD for write cam)
   input  logic [TS_W-1:0]              skid_cam_ts,        // gc stamped at the mclk accept stage
 
-  // complement cam (other direction, same rank) — cross-direction hazard, paired export/import
+  // complement cam (other direction, same rank) — cross-direction hazard, paired export/import.
+  // Pure comb every cycle: each of my entries vs ALL complement entries (DEPTH x DEPTH grid), no clocked search.
   output logic [DEPTH-1:0]             cam_cmpl_valid,
   output logic [DEPTH-1:0][BANKID_W-1:0] cam_cmpl_bank_id,
   output logic [DEPTH-1:0][LINE_W-1:0] cam_cmpl_line,
@@ -54,24 +56,26 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
   input  logic [DEPTH-1:0][TS_W-1:0]   cmpl_cam_ts,
 
   // scoreboards (this rank) — readiness timing. PROVISIONAL: room-only vs +timing still open (spec §6);
-  // leave the interface, revisit whether it changes.
-  input  logic [NLB-1:0]               sb_cam_can_act,
-  input  logic [NLB-1:0]               sb_cam_can_cas,     // cas = rd for a read cam, wr for a write cam
-  input  logic [NLB-1:0]               bgsb_cam_can_act,
-  input  logic [NLB-1:0]               bgsb_cam_can_cas,
-  input  logic [NLB-1:0]               rsb_cam_can_act,
-  input  logic [NLB-1:0]               rsb_cam_can_cas,
+  // leave the interface, revisit whether it changes. Dims: sb per BANK (32), bgsb per BANK-GROUP (8),
+  // rsb per RANK (scalar, this instance's rank).
+  input  logic [NBANK-1:0]             sb_cam_can_act,
+  input  logic [NBANK-1:0]             sb_cam_can_cas,     // cas = rd for a read cam, wr for a write cam
+  input  logic [NBG-1:0]               bgsb_cam_can_act,
+  input  logic [NBG-1:0]               bgsb_cam_can_cas,
+  input  logic                         rsb_cam_can_act,
+  input  logic                         rsb_cam_can_cas,
 
   // page table / open-row feedback (from this rank's sched). PRE is asserted by the bank FSM and the
   // sched picks it; here the cam only consumes open_row_valid + the ACT broadcast that sets page_hit.
-  input  logic [NLB-1:0][ROW_W-1:0]    sched_cam_open_row,
-  input  logic [NLB-1:0]               sched_cam_open_row_valid,
+  // Sized to ALL 32 banks: bank_id addresses any of them, CSR addr map decides the per-request spread.
+  input  logic [NBANK-1:0][ROW_W-1:0]  sched_cam_open_row,
+  input  logic [NBANK-1:0]             sched_cam_open_row_valid,
   input  logic                         sched_cam_act_bcast_valid,   // an ACT issued this cycle (set page_hit)
   input  logic [BANKID_W-1:0]          sched_cam_act_bcast_bank,
   input  logic [ROW_W-1:0]             sched_cam_act_bcast_row,
 
   // maintenance gate (this rank): a bank refreshing/precharging is not pickable
-  input  logic [NLB-1:0]               maint_cam_bank_pending,
+  input  logic [NBANK-1:0]             maint_cam_bank_pending,
 
   // candidates out -> sched; issue in <- sched
   output logic [DEPTH-1:0]             cam_sched_cas_ready,   // row-hit, eligible this cycle

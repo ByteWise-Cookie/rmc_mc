@@ -94,7 +94,11 @@ package rmc_cfg_pkg;
   parameter int PKTS_PER_RANK = MAX_REQ_PKTS / (N_CH * N_RANKS);    // 16
   parameter int P_MAX         = 4;                      // packets/bank (CSR-knob down to 2)
   parameter int BANKS_USED    = PKTS_PER_RANK / P_MAX;  // 4 banks (in 4 different BGs)
-  parameter int N_LIVE_BANKS  = BANKS_USED;             // 4 — per-rank page table size (one rank per pool)
+  parameter int N_LIVE_BANKS  = N_BANK;                 // 32 — page table / per-bank scoreboard index. bank_id
+                                                        // (5b) addresses ANY of a rank's 32 banks; the CSR addr
+                                                        // map decides how one request's packets spread, so the
+                                                        // table can NEVER be bounded to a subset. (BANKS_USED=4 is
+                                                        // only one request's bank spread under one CSR map — not this.)
   parameter int BG_LO_W       = (BANKS_USED > 1) ? $clog2(BANKS_USED) : 1; // BGs rotated
   parameter int BG_HI_W       = BG_W - BG_LO_W;         // remaining BG bits (which BG set)
   parameter int COL_LO_W      = (P_MAX > 1) ? $clog2(P_MAX) : 1;    // row-hit revisit bits
