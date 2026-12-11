@@ -77,16 +77,27 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
   // maintenance gate (this rank): a bank refreshing/precharging is not pickable
   input  logic [NBANK-1:0]             maint_cam_bank_pending,
 
-  // candidates out -> sched; issue in <- sched
-  output logic [DEPTH-1:0]             cam_sched_cas_ready,   // row-hit, eligible this cycle
-  output logic [DEPTH-1:0]             cam_sched_act_ready,   // row-miss, eligible this cycle
+  // candidates out -> sched. Readiness is PER-BANK, so a stalled bank never blocks a ready one
+  // (any-ready across banks via the matrix win).
+  output logic [DEPTH-1:0]             cam_sched_cas_ready,   // row-hit on the open row, eligible this cycle
+  output logic [DEPTH-1:0]             cam_sched_act_ready,   // row-miss whose bank is CLOSED + can_act, eligible
   output logic [DEPTH-1:0]             cam_sched_win_cas,     // one-hot: OLDEST ready row-hit (CAS)
-  output logic [DEPTH-1:0]             cam_sched_win_act,     // one-hot: OLDEST ready row-miss (ACT)
+  output logic [DEPTH-1:0]             cam_sched_win_act,     // one-hot: OLDEST ready row-miss (ACT); its row -> issue_row
   output logic [DEPTH-1:0][BANKID_W-1:0] cam_sched_bank_id,   // decoded bank per entry
-  input  logic                         sched_cam_issue_fire,
-  input  logic [PTR_W-1:0]             sched_cam_issue_ptr,
 
-  // payload out, read on issue (the picked entry)
+  // per-bank PRE evidence (N_BANK wide). PRE is bank-FSM-asserted and carries ONLY a bank (no cam
+  // entry). The bank FSM forms pre_want[b] = open_valid[b] & ~cas_pending[b] & blocked_miss[b]
+  // (+ run_cap/maint), gated by its can_pre[b]. N misses to one bank serialize oldest-first: PRE b ->
+  // bank closes -> those misses become act_ready -> win_act takes the oldest -> ACT its row, repeat.
+  output logic [NBANK-1:0]             cam_sched_cas_pending,  // bank has a row-hit still to serve on its open row
+  output logic [NBANK-1:0]             cam_sched_blocked_miss, // bank has a valid entry wanting a different row (open row blocks it)
+
+  // issue in <- sched: the sched resolves the final cross-choice (CAS/ACT/PRE, dir, rank) among the
+  // candidates above and names the chosen cam slot here; the cam clears it, frees its slot, muxes payload.
+  input  logic                         sched_cam_issue_fire,
+  input  logic [PTR_W-1:0]             sched_cam_issue_ptr,   // which cam slot the sched issued this cycle
+
+  // payload out, read on issue (the entry named by issue_ptr): {rob_idx,slot,col} for a CAS, row for an ACT
   output logic [ROB_IDX_W-1:0]         cam_sched_issue_rob_idx,
   output logic [SLOT_W-1:0]            cam_sched_issue_slot,
   output logic [COL_W-1:0]             cam_sched_issue_col,
@@ -143,6 +154,8 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
   assign cam_sched_act_ready     = '0;
   assign cam_sched_win_cas       = '0;
   assign cam_sched_win_act       = '0;
+  assign cam_sched_cas_pending   = '0;
+  assign cam_sched_blocked_miss  = '0;
   assign cam_sched_bank_id       = bank_id_q;
   assign cam_sched_issue_rob_idx = '0;
   assign cam_sched_issue_slot    = '0;
