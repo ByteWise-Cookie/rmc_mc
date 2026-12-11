@@ -59,7 +59,10 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
   // leave the interface, revisit whether it changes. Dims: sb per BANK (32), bgsb per BANK-GROUP (8),
   // rsb per RANK (scalar, this instance's rank).
   input  logic [NBANK-1:0]             sb_cam_can_act,
-  input  logic [NBANK-1:0]             sb_cam_can_cas,     // cas = rd for a read cam, wr for a write cam
+  input  logic [NBANK-1:0]             sb_cam_can_cas,     // cas = rd for a read cam, wr for a write cam.
+                                                           // Also carries the run-cap hold: the bank FSM owns the
+                                                           // per-page CAS-streak weight and drops can_cas[b] when it
+                                                           // trips, so cas_ready[b] falls and an older ACT/PRE wins.
   input  logic [NBG-1:0]               bgsb_cam_can_act,
   input  logic [NBG-1:0]               bgsb_cam_can_cas,
   input  logic                         rsb_cam_can_act,
