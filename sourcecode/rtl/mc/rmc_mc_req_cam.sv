@@ -63,6 +63,7 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
                                                            // Also carries the run-cap hold: the bank FSM owns the
                                                            // per-page CAS-streak weight and drops can_cas[b] when it
                                                            // trips, so cas_ready[b] falls and an older ACT/PRE wins.
+  input  logic [NBANK-1:0]             sb_cam_can_pre,     // tRAS/tRTP/tWR met for this bank (gates win_pre)
   input  logic [NBG-1:0]               bgsb_cam_can_act,
   input  logic [NBG-1:0]               bgsb_cam_can_cas,
   input  logic                         rsb_cam_can_act,
@@ -88,12 +89,18 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
   output logic [DEPTH-1:0]             cam_sched_win_act,     // one-hot: OLDEST ready row-miss (ACT); its row -> issue_row
   output logic [DEPTH-1:0][BANKID_W-1:0] cam_sched_bank_id,   // decoded bank per entry
 
-  // per-bank PRE evidence (N_BANK wide). PRE is bank-FSM-asserted and carries ONLY a bank (no cam
-  // entry). The bank FSM forms pre_want[b] = open_valid[b] & ~cas_pending[b] & blocked_miss[b]
-  // (+ run_cap/maint), gated by its can_pre[b]. N misses to one bank serialize oldest-first: PRE b ->
-  // bank closes -> those misses become act_ready -> win_act takes the oldest -> ACT its row, repeat.
+  // per-bank PRE evidence (N_BANK wide). PRE carries ONLY a bank (no cam entry read).
   output logic [NBANK-1:0]             cam_sched_cas_pending,  // bank has a row-hit still to serve on its open row
   output logic [NBANK-1:0]             cam_sched_blocked_miss, // bank has a valid entry wanting a different row (open row blocks it)
+
+  // PRE pick (matrix, like win_cas/win_act): oldest entry among the PRE-eligible set, cross-bank, so
+  // the globally-oldest blocked request's bank closes first. pre_elig[i] gated POST can_pre + ~cas_pending:
+  //   pre_elig[i] = valid & ~page_hit & open_valid[b] & ~cas_pending[b] & can_pre[b] & ~maint[b]
+  //   win_pre[i]  = pre_elig[i] & ~|(pre_elig & older_q[i])
+  // pre_bank = bank the FSM then PREs; after it closes, that bank's misses -> act_ready (win_act oldest).
+  output logic [DEPTH-1:0]             cam_sched_win_pre,      // one-hot: OLDEST PRE-eligible entry
+  output logic [BANKID_W-1:0]          cam_sched_pre_bank,     // bank_id of win_pre (the bank to PRE)
+  output logic                         cam_sched_pre_valid,    // any PRE-eligible entry this cycle
 
   // issue in <- sched: the sched resolves the final cross-choice (CAS/ACT/PRE, dir, rank) among the
   // candidates above and names the chosen cam slot here; the cam clears it, frees its slot, muxes payload.
@@ -159,6 +166,9 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
   assign cam_sched_win_act       = '0;
   assign cam_sched_cas_pending   = '0;
   assign cam_sched_blocked_miss  = '0;
+  assign cam_sched_win_pre       = '0;
+  assign cam_sched_pre_bank      = '0;
+  assign cam_sched_pre_valid     = 1'b0;
   assign cam_sched_bank_id       = bank_id_q;
   assign cam_sched_issue_rob_idx = '0;
   assign cam_sched_issue_slot    = '0;
