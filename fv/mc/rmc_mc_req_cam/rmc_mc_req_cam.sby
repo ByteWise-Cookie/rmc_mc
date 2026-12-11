@@ -1,0 +1,33 @@
+# rmc_mc_req_cam formal run. Run from fv/:  make reqcam [T=<task>]
+#   d6    DEPTH 6, TS_W 4  — small pool, reaches full / hazard corners fast
+#   d24   DEPTH 24, TS_W 6 — DDR5 pool depth (heavier; prove may need induction help)
+
+[tasks]
+d6_prove   d6 prove
+d6_cover   d6 cover
+d6_bmc     d6 bmc
+d24_bmc    d24 bmc
+d24_cover  d24 cover
+
+[options]
+prove: mode prove
+bmc:   mode bmc
+bmc:   depth 20
+cover: mode cover
+cover: depth 20
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+plugin -i slang
+d6:  read_slang --top rmc_mc_req_cam --no-implicit-memories -D FORMAL -G DEPTH=6  -G TS_W=4 rmc_cfg_pkg.sv rmc_mc_req_cam.sv rmc_mc_req_cam_fv.sv rmc_mc_req_cam_bind.sv
+d24: read_slang --top rmc_mc_req_cam --no-implicit-memories -D FORMAL -G DEPTH=24 -G TS_W=6 rmc_cfg_pkg.sv rmc_mc_req_cam.sv rmc_mc_req_cam_fv.sv rmc_mc_req_cam_bind.sv
+prep -top rmc_mc_req_cam
+async2sync
+
+[files]
+../sourcecode/rtl/pkg/rmc_cfg_pkg.sv
+../sourcecode/rtl/mc/rmc_mc_req_cam.sv
+mc/rmc_mc_req_cam/rmc_mc_req_cam_fv.sv
+mc/rmc_mc_req_cam/rmc_mc_req_cam_bind.sv

@@ -36,3 +36,4 @@ fv/**/*.jou
 *.swp
 *~
 .DS_Store
+fv/work/
