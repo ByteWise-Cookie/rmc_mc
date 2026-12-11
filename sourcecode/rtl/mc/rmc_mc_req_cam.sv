@@ -39,7 +39,7 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
   input  logic                         skid_cam_valid,
   output logic                         cam_skid_ready,
   input  logic [LINE_W-1:0]            skid_cam_line,      // DRAM line {bg,ba,row,col}, rank already stripped by the mux
-  input  logic [BANKID_W-1:0]          skid_cam_bank_id,   // {bg,bank} — or decode here from line (see note)
+                                                           // bank_id {bg,bank} is decoded from the top of this line here
   input  logic [ROB_IDX_W-1:0]         skid_cam_rob_idx,
   input  logic [SLOT_W-1:0]            skid_cam_slot,      // data-SRAM slot (RD for read cam, WD for write cam)
   input  logic [TS_W-1:0]              skid_cam_ts,        // gc stamped at the mclk accept stage
@@ -129,51 +129,170 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
   // age matrix: older_q[i][j] = entry i is older than entry j (antisymmetric)
   logic [DEPTH-1:0][DEPTH-1:0]      older_q;
 
-  // intake: free-slot select + bank decode (spec §2.0 / §2.2)
-  // TODO: free_sel = lowest free slot; on s0_fire write {line, ts, meta} into free_sel and decode
-  //       bank_id {bg,bank} from the line here. cam_skid_ready = ~full (plus the 1-deep S0 skid).
+  // field extract (line = {bg, ba, row, col} MSB..LSB); bank_id = {bg,ba} = top BANKID_W bits
+  function automatic logic [ROW_W-1:0]    f_row (input logic [LINE_W-1:0] l); return l[COL_LSB+COL_W +: ROW_W]; endfunction
+  function automatic logic [COL_W-1:0]    f_col (input logic [LINE_W-1:0] l); return l[COL_LSB    +: COL_W];  endfunction
+  function automatic logic [BANKID_W-1:0] f_bank(input logic [LINE_W-1:0] l); return l[LINE_W-1   -: BANKID_W]; endfunction
+  // older-in-wrapped-time: a older than b when signed(a-b) < 0 (residency < half the ts range, spec §6b)
+  function automatic logic ts_before(input logic [TS_W-1:0] a, input logic [TS_W-1:0] b);
+    logic [TS_W-1:0] d;
+    d = a - b;
+    return d[TS_W-1];
+  endfunction
 
-  // cross-direction hazard: live ts-mask over the complement cam (spec §2.3)
-  // TODO: cross_haz[i] = OR_j ( cmpl valid & same-line (bank_id+line) & ts_older(cmpl_ts[j], ts[i]) ).
-  //       NOTE (open, user to confirm): how the hazard interacts with cas_ready/act_ready reporting
-  //       (does a hazarded entry still show hit/miss, or is it masked out of the candidate set?). Left
-  //       undecided on purpose — flag only.
+  // per-entry bank group (for the per-BG scoreboard)
+  function automatic logic [BG_W-1:0]     f_bg  (input logic [BANKID_W-1:0] bid); return bid[BANKID_W-1 -: BG_W]; endfunction
 
-  // page_hit: ACT-broadcast set + live open_row_valid gate (spec §2.4)
-  // TODO: set page_hit_set_q[i] on an ACT broadcast matching {bank_id,row} (col masked) or at intake
-  //       vs CURRENT open_row; page_hit[i] = page_hit_set_q[i] & open_row_valid[bank_of(i)].
+  // intake: lowest free slot + accept handshake
+  logic [PTR_W-1:0] free_sel;
+  logic             have_free, s0_fire;
+  always_comb begin
+    free_sel  = '0;
+    have_free = 1'b0;
+    for (int k = DEPTH-1; k >= 0; k--)
+      if (!valid_q[k]) begin free_sel = k[PTR_W-1:0]; have_free = 1'b1; end
+  end
+  assign cam_skid_ready = have_free;                 // ~full; the 2-deep post-mux skid is upstream
+  assign s0_fire        = skid_cam_valid & cam_skid_ready;
 
-  // readiness: page_hit & can_* (3 scoreboards) & ~hazard & ~maint (spec §2.4)
-  // TODO: bank_can_cas[i]/bank_can_act[i] = AND of sb_/bgsb_/rsb_ for this entry's bank; combine with
-  //       page_hit + ~cross_haz + ~maint into cas_ready / act_ready.
+  logic [BANKID_W-1:0] in_bank;
+  logic [ROW_W-1:0]    in_row;
+  assign in_bank = f_bank(skid_cam_line);
+  assign in_row  = f_row (skid_cam_line);
 
-  // age matrix pick: oldest-ready CAS + oldest-ready ACT (spec §2.5)
-  // TODO: win_cas[i] = cas_ready[i] & ~|(cas_ready & older_q[i]); same for win_act over act_ready.
-  //       Maintain older_q on intake (new entry younger than all valid) and on issue (slot freed).
+  // cross-direction hazard (ts-mask): entry i is held if the complement cam holds an OLDER op to the
+  // same line. Pure comb, DEPTH x DEPTH. A hazarded entry is masked out of every candidate set below
+  // (conservative hold-until-clear). NOTE: this masking policy is the open item to confirm with review.
+  logic [DEPTH-1:0] cross_haz;
+  always_comb begin
+    for (int i = 0; i < DEPTH; i++) begin
+      cross_haz[i] = 1'b0;
+      for (int j = 0; j < DEPTH; j++)
+        if (cmpl_cam_valid[j] & (cmpl_cam_line[j] == line_q[i]) & ts_before(cmpl_cam_ts[j], ts_q[i]))
+          cross_haz[i] = 1'b1;
+    end
+  end
 
-  // issue: sched pops sched_cam_issue_ptr -> clear valid, free slot, read payload (spec §2.6)
-  // TODO: on issue_fire clear valid_q[issue_ptr], recycle the slot, drive the payload outputs.
+  // page_hit: latched set (ACT broadcast / intake vs the open row) gated live by open_row_valid, so no
+  // per-entry 32:1 open_row mux in the readiness cone (only a 1-bit valid mux).
+  logic [DEPTH-1:0] page_hit;
+  always_comb
+    for (int i = 0; i < DEPTH; i++)
+      page_hit[i] = valid_q[i] & page_hit_set_q[i] & sched_cam_open_row_valid[bank_id_q[i]];
 
-  // STUB outputs (skeleton: tie to defaults so it elaborates; replaced by the logic above)
-  assign cam_skid_ready          = 1'b0;
+  // readiness (per-bank): CAS = hit + can_cas; ACT = miss on a CLOSED bank + can_act. Both gated by
+  // maintenance and the cross-direction hazard. can_* = AND of the bank / BG / rank scoreboards.
+  logic [DEPTH-1:0] cas_ready, act_ready, pre_elig;
+  logic [DEPTH-1:0] bank_can_cas, bank_can_act;
+  always_comb begin
+    for (int i = 0; i < DEPTH; i++) begin
+      bank_can_cas[i] = sb_cam_can_cas[bank_id_q[i]] & bgsb_cam_can_cas[f_bg(bank_id_q[i])] & rsb_cam_can_cas;
+      bank_can_act[i] = sb_cam_can_act[bank_id_q[i]] & bgsb_cam_can_act[f_bg(bank_id_q[i])] & rsb_cam_can_act;
+    end
+  end
+  always_comb begin
+    for (int i = 0; i < DEPTH; i++) begin
+      cas_ready[i] = valid_q[i] &  page_hit[i] & bank_can_cas[i]
+                   & ~maint_cam_bank_pending[bank_id_q[i]] & ~cross_haz[i];
+      act_ready[i] = valid_q[i] & ~page_hit[i] & ~sched_cam_open_row_valid[bank_id_q[i]] & bank_can_act[i]
+                   & ~maint_cam_bank_pending[bank_id_q[i]] & ~cross_haz[i];
+    end
+  end
+
+  // per-bank PRE evidence + PRE eligibility. cas_pending: any valid hit still on the open row (don't
+  // PRE while hits remain). blocked_miss: a non-hazarded valid miss while a row is open. pre_elig: a
+  // blocked miss on a bank whose hits are drained and whose PRE timing (can_pre) is met.
+  logic [NBANK-1:0] cas_pending, blocked_miss;
+  always_comb begin
+    cas_pending  = '0;
+    blocked_miss = '0;
+    for (int i = 0; i < DEPTH; i++) begin
+      if (valid_q[i] &  page_hit[i])                         cas_pending [bank_id_q[i]] = 1'b1;
+      if (valid_q[i] & ~page_hit[i] & ~cross_haz[i]
+                     & sched_cam_open_row_valid[bank_id_q[i]]) blocked_miss[bank_id_q[i]] = 1'b1;
+    end
+  end
+  always_comb
+    for (int i = 0; i < DEPTH; i++)
+      pre_elig[i] = valid_q[i] & ~page_hit[i] & ~cross_haz[i]
+                  & sched_cam_open_row_valid[bank_id_q[i]] & ~cas_pending[bank_id_q[i]]
+                  & sb_cam_can_pre[bank_id_q[i]] & ~maint_cam_bank_pending[bank_id_q[i]];
+
+  // age-matrix pick: oldest ready entry of each class. older_q[i] = entries older than i; i wins iff
+  // no older entry in the same ready set. One-hot by antisymmetry of the matrix.
+  logic [DEPTH-1:0] win_cas, win_act, win_pre;
+  always_comb
+    for (int i = 0; i < DEPTH; i++) begin
+      win_cas[i] = cas_ready[i] & ~|(cas_ready & older_q[i]);
+      win_act[i] = act_ready[i] & ~|(act_ready & older_q[i]);
+      win_pre[i] = pre_elig [i] & ~|(pre_elig  & older_q[i]);
+    end
+
+  // PRE bank = bank of the one-hot win_pre entry (OR-select, one-hot so only one term survives)
+  logic [BANKID_W-1:0] pre_bank;
+  always_comb begin
+    pre_bank = '0;
+    for (int i = 0; i < DEPTH; i++) if (win_pre[i]) pre_bank |= bank_id_q[i];
+  end
+
+  // issue payload: pure read of the slot the sched named (fire does the clear below)
+  logic [META_W-1:0] issue_meta;
+  assign issue_meta = meta_q[sched_cam_issue_ptr];
+
+  // sequential: intake write + bank decode, ACT-broadcast page_hit update, issue drain, age matrix
+  always_ff @(posedge mclk or negedge mrstn) begin
+    if (!mrstn) begin
+      valid_q        <= '0;
+      page_hit_set_q <= '0;
+      older_q        <= '0;
+    end else begin
+      // ACT broadcast: refresh page_hit_set on every valid entry of the broadcast bank
+      if (sched_cam_act_bcast_valid)
+        for (int i = 0; i < DEPTH; i++)
+          if (valid_q[i] & (bank_id_q[i] == sched_cam_act_bcast_bank))
+            page_hit_set_q[i] <= (f_row(line_q[i]) == sched_cam_act_bcast_row);
+
+      // intake: write the free slot, decode bank, seed page_hit vs the current open row, set age
+      if (s0_fire) begin
+        valid_q       [free_sel] <= 1'b1;
+        line_q        [free_sel] <= skid_cam_line;
+        bank_id_q     [free_sel] <= in_bank;
+        ts_q          [free_sel] <= skid_cam_ts;
+        meta_q        [free_sel] <= {skid_cam_rob_idx, skid_cam_slot};
+        page_hit_set_q[free_sel] <= sched_cam_open_row_valid[in_bank] & (sched_cam_open_row[in_bank] == in_row);
+        older_q       [free_sel] <= valid_q;                 // new entry is younger than all current valids
+        for (int j = 0; j < DEPTH; j++) older_q[j][free_sel] <= 1'b0;   // nobody is younger-than-new
+      end
+
+      // issue: clear the drained slot + wipe its age row/column
+      if (sched_cam_issue_fire) begin
+        valid_q       [sched_cam_issue_ptr] <= 1'b0;
+        page_hit_set_q[sched_cam_issue_ptr] <= 1'b0;
+        older_q       [sched_cam_issue_ptr] <= '0;
+        for (int j = 0; j < DEPTH; j++) older_q[j][sched_cam_issue_ptr] <= 1'b0;
+      end
+    end
+  end
+
+  // outputs
   assign cam_cmpl_valid          = valid_q;
   assign cam_cmpl_bank_id        = bank_id_q;
   assign cam_cmpl_line           = line_q;
   assign cam_cmpl_ts             = ts_q;
-  assign cam_sched_cas_ready     = '0;
-  assign cam_sched_act_ready     = '0;
-  assign cam_sched_win_cas       = '0;
-  assign cam_sched_win_act       = '0;
-  assign cam_sched_cas_pending   = '0;
-  assign cam_sched_blocked_miss  = '0;
-  assign cam_sched_win_pre       = '0;
-  assign cam_sched_pre_bank      = '0;
-  assign cam_sched_pre_valid     = 1'b0;
+  assign cam_sched_cas_ready     = cas_ready;
+  assign cam_sched_act_ready     = act_ready;
+  assign cam_sched_win_cas       = win_cas;
+  assign cam_sched_win_act       = win_act;
+  assign cam_sched_cas_pending   = cas_pending;
+  assign cam_sched_blocked_miss  = blocked_miss;
+  assign cam_sched_win_pre       = win_pre;
+  assign cam_sched_pre_bank      = pre_bank;
+  assign cam_sched_pre_valid     = |pre_elig;
   assign cam_sched_bank_id       = bank_id_q;
-  assign cam_sched_issue_rob_idx = '0;
-  assign cam_sched_issue_slot    = '0;
-  assign cam_sched_issue_col     = '0;
-  assign cam_sched_issue_row     = '0;
+  assign cam_sched_issue_rob_idx = issue_meta[META_W-1 -: ROB_IDX_W];
+  assign cam_sched_issue_slot    = issue_meta[SLOT_W-1:0];
+  assign cam_sched_issue_col     = f_col(line_q[sched_cam_issue_ptr]);
+  assign cam_sched_issue_row     = f_row(line_q[sched_cam_issue_ptr]);
   assign cam_full                = &valid_q;
   assign cam_idle                = ~|valid_q;
 
