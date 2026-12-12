@@ -88,6 +88,10 @@ module rmc_mc_bank import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
   logic [ROW_W-1:0] open_row_q;
   logic             open_row_valid_q;
 
+  // TRIM-LATER: these per-bank timing counters move to rmc_mc_timing_fab (the unified per-channel timing
+  // authority). When the fabric fills + the rank top is wired, delete trcd/trp/tras/trc/tcas2pre/tccd/
+  // tref here and take can_act/can_cas/can_pre from the fabric; the bank keeps STATE only (open-row latch
+  // + CAS skid + FSM). Left in place for now so the built+FV bank stays green standalone.
   // timing down-counters (loaded on the triggering command, count to 0 = constraint met)
   logic [7:0]       trcd_cnt;    // ACT -> RD/WR
   logic [7:0]       trp_cnt;     // PRE -> ACT
