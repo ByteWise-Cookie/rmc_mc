@@ -47,25 +47,55 @@ module rmc_mc_dfi_rd import rmc_cfg_pkg::*; import rmc_mc_timing_pkg::*; #(
 );
 
   // read pipeline state
-  logic [7:0]           rd_tap_q;       // launch -> first capture countdown (RL + tphy_rdlat)
-  logic [7:0]           burst_cnt_q;    // BL/2 capture-beat counter
-  logic                 rd_active_q;
-  logic [LINE_BITS-1:0] rd_asm_q;       // assembled line (deskew/shift target)
+  // GEAR-1 fill: capture one data phase per mclk into the line, advancing on dfi_rddata_valid.
+  // BEATS = BL/2 phases assemble the 512b line, then one RD-SRAM write. Multi-gear (G phases/mclk,
+  // deskew via shift_ctl / wr_en_ctl in the image) is the NEXT step; at G>1 only phase 0 is consumed.
+  localparam int BCNT_W = (BEATS > 1) ? $clog2(BEATS) : 1;
+
+  typedef enum logic [1:0] { R_IDLE, R_WAIT, R_CAPTURE, R_WRITE } rd_state_e;
+  rd_state_e            state_q;
+  logic [7:0]           rd_tap_q;       // launch -> capture-window countdown (cl + tphy_rdlat, mclk @ gear-1)
+  logic [BCNT_W-1:0]    burst_cnt_q;    // remaining capture beats (BEATS-1 .. 0)
+  logic [LINE_BITS-1:0] rd_asm_q;       // assembled line
   logic [RPTR_W-1:0]    rd_ptr_q;
 
-  // ---- logic (TODO) ----
-  // on sched_rd_launch: latch rd_ptr; load rd_tap = cl + tphy_rdlat (RL alignment). TODO.
-  // rd_tap down-counts; at 0 raise dfi_rddata_en for the capture window and start burst_cnt = BEATS. TODO.
-  // capture: for each active phase per gear_mask, shift the phase slice into rd_asm (shift_ctl deskew,
-  //   wr_en_ctl per-cell enables per gear in the image); qualify by dfi_rddata_valid. TODO.
-  // when the line is complete, drive rd_sram_wen/waddr=rd_ptr/wdata=rd_asm; pulse rd_done. TODO.
+  wire capturing = (state_q == R_CAPTURE);
+  wire ph0_valid = dfi_rddata_valid[0];                 // gear-1: phase 0 only
+  wire [BCNT_W-1:0] beat = BCNT_W'(BEATS-1) - burst_cnt_q;
 
-  // STUB outputs (skeleton)
-  assign dfi_rddata_en = '0;
-  assign rd_sram_wen   = 1'b0;
-  assign rd_sram_waddr = '0;
-  assign rd_sram_wdata = '0;
-  assign rd_busy       = rd_active_q;
-  assign rd_done       = 1'b0;
+  always_ff @(posedge mclk or negedge mrstn) begin
+    if (!mrstn) begin
+      state_q <= R_IDLE; rd_tap_q <= '0; burst_cnt_q <= '0; rd_asm_q <= '0; rd_ptr_q <= '0;
+    end else unique case (state_q)
+      R_IDLE: if (sched_rd_launch) begin
+                rd_ptr_q <= sched_rd_ptr;
+                rd_tap_q <= 8'(timing.cl) + tphy_rdlat;   // RL alignment; TODO sub-mclk phase offset
+                state_q  <= R_WAIT;
+              end
+      R_WAIT: if (rd_tap_q <= 8'd1) begin
+                burst_cnt_q <= BCNT_W'(BEATS-1);
+                state_q     <= R_CAPTURE;
+              end else rd_tap_q <= rd_tap_q - 8'd1;
+      R_CAPTURE: if (ph0_valid) begin
+                rd_asm_q[beat*PH_DATA_W +: PH_DATA_W] <= dfi_rddata[0 +: PH_DATA_W];
+                if (burst_cnt_q == '0) state_q <= R_WRITE;      // last beat captured this cycle
+                else                   burst_cnt_q <= burst_cnt_q - 1'b1;
+              end
+      R_WRITE: state_q <= R_IDLE;                               // one-cycle RD-SRAM write
+      default: state_q <= R_IDLE;
+    endcase
+  end
+
+  // DFI read-capture window: hold rddata_en across the expected burst (PHY returns data+valid in it).
+  // TODO: precise en-lead vs valid phase offset; qualify/skew per gear (shift_ctl, wr_en_ctl).
+  assign dfi_rddata_en = {{(G-1){1'b0}}, capturing};
+
+  // RD-SRAM write: land the assembled line one cycle after the last beat
+  assign rd_sram_wen   = (state_q == R_WRITE);
+  assign rd_sram_waddr = rd_ptr_q;
+  assign rd_sram_wdata = rd_asm_q;
+
+  assign rd_busy = (state_q != R_IDLE);
+  assign rd_done = (state_q == R_WRITE);
 
 endmodule : rmc_mc_dfi_rd
