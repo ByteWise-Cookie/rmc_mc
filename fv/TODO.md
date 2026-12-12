@@ -16,6 +16,9 @@ Legend: elab = verilator --assert elaborates ; prove/cover/bmc = sby task result
 |--------|-------------------|------|-------|-------|------|--------------------------------------------|
 | reqcam | rmc_mc_req_cam    | ok   | todo  | ok    | ok   | d6 bmc(20)+cover PASS; d24 + prove pending  |
 | bank   | rmc_mc_bank       | ok   | todo  | ok    | ok   | FSM filled; s2 bmc+cover PASS (7 covers)     |
+| dficmd | rmc_mc_dfi_cmd    | ok   | todo  | ok    | ok   | g1/g4 bmc+cover PASS; carry@g1, phase1@g4   |
+| dfiwr  | rmc_mc_dfi_wr     | ok   | todo  | ok    | ok   | g1/g4 bmc+cover PASS (launch/burst/done)    |
+| dfird  | rmc_mc_dfi_rd     | ok   | todo  | ok    | ok   | g1/g4 bmc+cover PASS (capture/write)        |
 
 ## reqcam — rmc_mc_req_cam (logic complete, prove me)
 
@@ -68,3 +71,19 @@ Env assumptions: `m_issue_onehot`, `m_{act,cas,pre}_legal` (sched gates on can_*
 - reqcam: d6_bmc PASS (bitwuzla, depth 20); d6_cover PASS (all 6 covers reached: cas/act/pre/full/haz/issue). harness landed.
 - bank: harness landed; s2_bmc FAIL step 0 on free state_q/skid_cnt (skeleton, expected — no FSM yet).
 - bank: FSM filled -> s2_bmc PASS, s2_cover PASS (all 7: act/maint/open/pre/cas/runcap/skidfull). safety invariants hold.
+- dfi trio (cmd/wr/rd): multi-gear harnesses landed. g1+g4 bmc+cover PASS each. cmd: accept/busy def,
+  per-phase CS one-hot, const pins, carry replays p0; covers carry@g1 + phase1 placement@g4. wr: en only
+  in burst, SRAM read only at launch, base<BEATS, busy/done track FSM. rd: en only in CAPTURE, SRAM write
+  only in WRITE, base<BEATS. prove/g2 + deeper bmc pending.
+
+## dfi trio — rmc_mc_dfi_{cmd,wr,rd} (multi-gear G=1/2/4, structural safety proven)
+
+Env assumptions: cmd `m_cmd1_gear` (2nd CA command only at gear>=2 — the sched <=G beats/mclk contract).
+wr/rd capture inputs (dfi_rddata/valid) left free.
+
+Open / to add:
+- data-content checks: wr phase p drives line beat base+p (bind the latched line + compare slices); rd
+  assembles dfi_rddata[p] into beat base+p. Needs the line value exposed — add a data tap.
+- cmd CA-pin decode: assert enc_beat0/beat1 pin patterns per JESD79-5 Table 241 (currently only CS/placement).
+- 2-subchannel packing + col->C alignment + ODT/parity land as RTL TODOs; add checks when filled.
+- g2 tasks + prove mode (k-induction) once the above data checks are in.

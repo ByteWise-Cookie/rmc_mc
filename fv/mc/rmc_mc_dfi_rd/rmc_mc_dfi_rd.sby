@@ -1,0 +1,36 @@
+# rmc_mc_dfi_rd formal run. Run from fv/:  make dfird [T=<task>]
+#   g1/g2/g4 = DFI gear. Full-gear capture cover gated to g2/g4.
+
+[tasks]
+g1_bmc    g1 bmc
+g1_prove  g1 prove
+g1_cover  g1 cover
+g2_bmc    g2 bmc
+g4_bmc    g4 bmc
+g4_cover  g4 cover
+
+[options]
+prove: mode prove
+bmc:   mode bmc
+bmc:   depth 24
+cover: mode cover
+cover: depth 24
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+plugin -i slang
+g1: read_slang --top rmc_mc_dfi_rd --no-implicit-memories -D FORMAL -G G=1 rmc_cfg_pkg.sv rmc_cmd_pkg.sv rmc_mc_timing_pkg.sv rmc_mc_dfi_rd.sv rmc_mc_dfi_rd_fv.sv rmc_mc_dfi_rd_bind.sv
+g2: read_slang --top rmc_mc_dfi_rd --no-implicit-memories -D FORMAL -G G=2 rmc_cfg_pkg.sv rmc_cmd_pkg.sv rmc_mc_timing_pkg.sv rmc_mc_dfi_rd.sv rmc_mc_dfi_rd_fv.sv rmc_mc_dfi_rd_bind.sv
+g4: read_slang --top rmc_mc_dfi_rd --no-implicit-memories -D FORMAL -G G=4 rmc_cfg_pkg.sv rmc_cmd_pkg.sv rmc_mc_timing_pkg.sv rmc_mc_dfi_rd.sv rmc_mc_dfi_rd_fv.sv rmc_mc_dfi_rd_bind.sv
+prep -top rmc_mc_dfi_rd
+async2sync
+
+[files]
+../sourcecode/rtl/pkg/rmc_cfg_pkg.sv
+../sourcecode/rtl/pkg/rmc_cmd_pkg.sv
+../sourcecode/rtl/pkg/rmc_mc_timing_pkg.sv
+../sourcecode/rtl/mc/dfi/rmc_mc_dfi_rd.sv
+mc/rmc_mc_dfi_rd/rmc_mc_dfi_rd_fv.sv
+mc/rmc_mc_dfi_rd/rmc_mc_dfi_rd_bind.sv

@@ -17,8 +17,11 @@ WORK := work
 # short name -> .sby file
 SBY_reqcam := mc/rmc_mc_req_cam/rmc_mc_req_cam.sby
 SBY_bank   := mc/rmc_mc_bank/rmc_mc_bank.sby
+SBY_dficmd := mc/rmc_mc_dfi_cmd/rmc_mc_dfi_cmd.sby
+SBY_dfiwr  := mc/rmc_mc_dfi_wr/rmc_mc_dfi_wr.sby
+SBY_dfird  := mc/rmc_mc_dfi_rd/rmc_mc_dfi_rd.sby
 
-MODULES := reqcam bank
+MODULES := reqcam bank dficmd dfiwr dfird
 
 .PHONY: all $(MODULES) traces wave clean
 all: $(MODULES)

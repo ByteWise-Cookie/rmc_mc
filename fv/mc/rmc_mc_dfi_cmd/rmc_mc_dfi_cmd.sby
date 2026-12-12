@@ -1,0 +1,35 @@
+# rmc_mc_dfi_cmd formal run. Run from fv/:  make dficmd [T=<task>]
+#   g1/g2/g4 = DFI gear. Covers are gear-gated (carry at g1, phase-1 placement at g2/g4).
+
+[tasks]
+g1_bmc    g1 bmc
+g1_prove  g1 prove
+g1_cover  g1 cover
+g2_bmc    g2 bmc
+g4_bmc    g4 bmc
+g4_cover  g4 cover
+
+[options]
+prove: mode prove
+bmc:   mode bmc
+bmc:   depth 12
+cover: mode cover
+cover: depth 12
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+plugin -i slang
+g1: read_slang --top rmc_mc_dfi_cmd --no-implicit-memories -D FORMAL -G G=1 rmc_cfg_pkg.sv rmc_cmd_pkg.sv rmc_mc_dfi_cmd.sv rmc_mc_dfi_cmd_fv.sv rmc_mc_dfi_cmd_bind.sv
+g2: read_slang --top rmc_mc_dfi_cmd --no-implicit-memories -D FORMAL -G G=2 rmc_cfg_pkg.sv rmc_cmd_pkg.sv rmc_mc_dfi_cmd.sv rmc_mc_dfi_cmd_fv.sv rmc_mc_dfi_cmd_bind.sv
+g4: read_slang --top rmc_mc_dfi_cmd --no-implicit-memories -D FORMAL -G G=4 rmc_cfg_pkg.sv rmc_cmd_pkg.sv rmc_mc_dfi_cmd.sv rmc_mc_dfi_cmd_fv.sv rmc_mc_dfi_cmd_bind.sv
+prep -top rmc_mc_dfi_cmd
+async2sync
+
+[files]
+../sourcecode/rtl/pkg/rmc_cfg_pkg.sv
+../sourcecode/rtl/pkg/rmc_cmd_pkg.sv
+../sourcecode/rtl/mc/dfi/rmc_mc_dfi_cmd.sv
+mc/rmc_mc_dfi_cmd/rmc_mc_dfi_cmd_fv.sv
+mc/rmc_mc_dfi_cmd/rmc_mc_dfi_cmd_bind.sv
