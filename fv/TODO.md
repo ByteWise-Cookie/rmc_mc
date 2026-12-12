@@ -15,7 +15,7 @@ Legend: elab = verilator --assert elaborates ; prove/cover/bmc = sby task result
 | target | module            | elab | prove | cover | bmc  | notes                                      |
 |--------|-------------------|------|-------|-------|------|--------------------------------------------|
 | reqcam | rmc_mc_req_cam    | ok   | todo  | ok    | ok   | d6 bmc(20)+cover PASS; d24 + prove pending  |
-| bank   | rmc_mc_bank       | ok   | todo  | todo  | todo | SKELETON: free-state FAIL now is EXPECTED   |
+| bank   | rmc_mc_bank       | ok   | todo  | ok    | ok   | FSM filled; s2 bmc+cover PASS (7 covers)     |
 
 ## reqcam — rmc_mc_req_cam (logic complete, prove me)
 
@@ -67,3 +67,4 @@ Env assumptions: `m_issue_onehot`, `m_{act,cas,pre}_legal` (sched gates on can_*
 (append newest last)
 - reqcam: d6_bmc PASS (bitwuzla, depth 20); d6_cover PASS (all 6 covers reached: cas/act/pre/full/haz/issue). harness landed.
 - bank: harness landed; s2_bmc FAIL step 0 on free state_q/skid_cnt (skeleton, expected — no FSM yet).
+- bank: FSM filled -> s2_bmc PASS, s2_cover PASS (all 7: act/maint/open/pre/cas/runcap/skidfull). safety invariants hold.
