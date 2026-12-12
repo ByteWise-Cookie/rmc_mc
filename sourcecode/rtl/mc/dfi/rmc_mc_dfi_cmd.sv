@@ -59,31 +59,104 @@ module rmc_mc_dfi_cmd import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; #(
 
   // fixed pin levels (single-die, explicit PRE, default BL16) — JESD79-5
   localparam logic BL_DFLT = 1'b1;   // BL*=H  -> default BL16
-  localparam logic AP_OFF  = 1'b1;   // CA10=H -> no auto-precharge (overridden by sched_cmdX_ap)
+  localparam logic AP_OFF  = 1'b1;   // CA10=H -> no auto-precharge (overridden by sched_cmd0_ap)
   localparam logic WRP_OFF = 1'b1;   // WR_Partial=H -> full write
   localparam logic RIR_1X  = 1'b1;   // refresh interval rate 1x
 
-  // phase-placement state (2nd-beat carry for 2-cycle commands straddling phases/cycles)
-  logic [CA_W-1:0] beat2_ca_q;
-  logic            beat2_pend_q;
+  // GEAR-1 fill: one CA command per mclk on phase 0; a 2-cycle command (ACT/RD/WR) drives its 2nd
+  // beat the next mclk (busy). Multi-gear phase packing (cmd1 + placing both beats across p0..p(G-1)
+  // in one mclk per gear_cfg) is the NEXT step — see TODO; at G>1 the upper phases deselect for now.
 
-  // ---- logic (TODO) ----
-  // CA encode per command: map {cmd_e, rank, bg, ba, row/col, ap} -> the two CA beats per JESD79-5
-  //   Table 241 (ACT: row across 2 beats; RD/WR: column + AP/BL/WRP; PRE/REF: 1 beat). TODO.
-  // phase placement: pack cmd0 (+its beat2) then cmd1 across p0..p(G-1) per gear_cfg; carry a beat
-  //   into beat2_*_q when it spills past the last phase of this mclk. TODO.
-  // cs/cke/odt per phase from the issuing rank; ca_busy when a 2nd beat is still owed. TODO.
+  // normalize address fields to the DDR5 pin counts
+  wire [17:0] r   = 18'(sched_cmd0_row);
+  wire [10:0] c   = 11'(sched_cmd0_col);   // offset already stripped at CIF; see col-alignment TODO
+  wire [2:0]  gbg = 3'(sched_cmd0_bg);
+  wire [1:0]  bba = 2'(sched_cmd0_ba);
 
-  // STUB outputs (skeleton)
-  assign dfi_address          = '0;
-  assign dfi_cs               = '0;
-  assign dfi_act_n            = '1;      // DDR5: act_n tied high
-  assign dfi_cke              = '1;
-  assign dfi_odt              = '0;
-  assign dfi_parity_in        = '0;
-  assign dfi_reset_n          = 1'b1;
+  wire two_cycle = (sched_cmd0 == CMD_ACT) || (sched_cmd0 == CMD_RD) || (sched_cmd0 == CMD_WR);
+
+  // 2nd-beat sequencer (phase-0 / gear-1)
+  logic            busy_q;
+  cmd_e            k_q;
+  logic [17:0]     r_q;
+  logic [10:0]     c_q;
+  logic [RANK_W-1:0] rank_q;
+
+  wire accept = sched_cmd0_valid & ~busy_q;        // a new command can be taken only when the bus is free
+
+  always_ff @(posedge mclk or negedge mrstn) begin
+    if (!mrstn) begin
+      busy_q <= 1'b0;
+      k_q    <= CMD_NOP;
+      r_q    <= '0; c_q <= '0; rank_q <= '0;
+    end else if (accept & two_cycle) begin
+      busy_q <= 1'b1;                               // drive the 2nd beat next mclk
+      k_q    <= sched_cmd0;
+      r_q    <= r; c_q <= c; rank_q <= sched_cmd0_rank;
+    end else begin
+      busy_q <= 1'b0;
+    end
+  end
+
+  // CA[13:0] builders (bit index = CA pin). Ported from rmc_mc_dfi_ca (JESD79-5 Table 241).
+  function automatic logic [CA_W-1:0] enc_beat0
+      (input cmd_e k, input logic [2:0] g, input logic [1:0] b, input logic [17:0] rr);
+    logic [CA_W-1:0] ca;
+    ca = '0;
+    unique case (k)
+      CMD_ACT: ca = {3'b000, g[2], g[1], g[0], b[1], b[0], rr[3], rr[2], rr[1], rr[0], 1'b0, 1'b0};
+      CMD_RD:  ca = {3'b000, g[2], g[1], g[0], b[1], b[0], BL_DFLT, 1'b1, 1'b1, 1'b1, 1'b0, 1'b1};
+      CMD_WR:  ca = {3'b000, g[2], g[1], g[0], b[1], b[0], BL_DFLT, 1'b0, 1'b1, 1'b1, 1'b0, 1'b1};
+      CMD_PRE: ca = {3'b000, g[2], g[1], g[0], b[1], b[0], 1'b0, 1'b1, 1'b1, 1'b0, 1'b1, 1'b1};
+      CMD_REFAB: ca = {4'b0000, 1'b1, RIR_1X, 3'b000, 1'b1, 2'b00, 2'b11};
+      // TODO (JESD79-5 Table 241): CMD_PREAB/PRESB, CMD_REFSB, CMD_RFM*, CMD_MRW/MRR, CMD_ZQCAL, MPC.
+      default: ca = {9'b0, 5'b11111};              // NOP (CA0..4 = H)
+    endcase
+    return ca;
+  endfunction
+
+  function automatic logic [CA_W-1:0] enc_beat1
+      (input cmd_e k, input logic [17:0] rr, input logic [10:0] cc);
+    logic [CA_W-1:0] ca;
+    ca = '0;
+    unique case (k)
+      CMD_ACT: ca = {rr[17], rr[16:4]};
+      CMD_RD:  ca = {3'b000, AP_OFF, 1'b0, cc[10], cc[9], cc[8], cc[7], cc[6], cc[5], cc[4], cc[3], cc[2]};
+      CMD_WR:  ca = {2'b00, WRP_OFF, AP_OFF, 1'b0, cc[10], cc[9], cc[8], cc[7], cc[6], cc[5], cc[4], cc[3], 1'b0};
+      default: ca = '0;
+    endcase
+    return ca;
+  endfunction
+
+  // phase-0 drive: 2nd beat (busy) on cs-deselect-of-others, else a fresh accepted command, else NOP
+  logic [CA_W-1:0]   ca0;
+  logic [N_CS-1:0]   cs0;                           // active-HIGH one-hot of the issuing rank
+  always_comb begin
+    ca0 = '0;
+    cs0 = '0;
+    if (busy_q) begin
+      ca0      = enc_beat1(k_q, r_q, c_q);
+      cs0[rank_q] = 1'b1;                           // 2nd beat still selects the same rank (CS held)
+    end else if (accept) begin
+      ca0      = enc_beat0(sched_cmd0, gbg, bba, r);
+      cs0[sched_cmd0_rank] = 1'b1;
+    end
+    // else: deselect (cs0 = 0)
+  end
+
+  // drive phase 0; upper phases deselect until the multi-gear packer lands
+  // TODO (multi-gear): place cmd0's two beats + cmd1 across p0..p(G-1) per gear_cfg (1:1 p0; 1:2
+  //   p0,p1; 1:4 p0..p3), carry a spilled 2nd beat into the next mclk's p0. cmd1_* feed this.
+  // TODO (col align): confirm sched_cmd0_col[9:0] -> C-pin mapping now that CIF strips the 6b offset.
+  assign dfi_address = {{((G-1)*CA_W){1'b0}}, ca0};
+  assign dfi_cs      = {{((G-1)*N_CS){1'b0}}, cs0};
+  assign dfi_act_n   = '1;                          // DDR5: act_n tied high
+  assign dfi_cke     = '1;
+  assign dfi_odt     = '0;                          // TODO: write-window ODT (owned by the wr path / odt ctl)
+  assign dfi_parity_in = '0;                        // TODO: DDR5 CA parity when enabled
+  assign dfi_reset_n = 1'b1;
   assign dfi_dram_clk_disable = 1'b0;
-  assign dfi_sched_ca_busy    = beat2_pend_q;
-  assign dfi_sched_accept     = 1'b0;
+  assign dfi_sched_ca_busy = busy_q;
+  assign dfi_sched_accept  = accept;
 
 endmodule : rmc_mc_dfi_cmd
