@@ -107,53 +107,144 @@ module rmc_mc_bank import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
     logic [SLOT_W-1:0]    slot;
     logic [COL_W-1:0]     col;
   } cas_skd_t;
-  cas_skd_t        skid_q [SKID_DEPTH];
-  logic [SKD_PW:0] skid_cnt;      // 0..SKID_DEPTH
+  cas_skd_t          skid_q [SKID_DEPTH];
+  logic [SKD_PW:0]   skid_cnt;    // 0..SKID_DEPTH
+  logic [SKD_PW-1:0] skid_wptr, skid_rptr;
+  logic [9:0]        tref_cnt;    // REFsb duration (t_rfcsb)
 
-  // ---- logic (TODO, no bodies yet) ----
+  // status wires
+  wire runcap_trip = (csr_run_cap != '0) && (streak_q >= csr_run_cap);
+  wire skid_full   = (skid_cnt == SKID_DEPTH[SKD_PW:0]);
+  wire skid_empty_w= (skid_cnt == '0);
+  cas_skd_t head;
+  assign    head   = skid_q[skid_rptr];
 
-  // state FSM: IDLE -ACT-> ACTING -tRCD-> OPEN -PRE-> PREING -tRP-> IDLE; MAINTING for REFsb.
-  // TODO: next-state from sched_bank_*_fire + ref_bank_fire + counters; legal only when the matching
-  //       can_* is set (the sched already gated on it, re-check here for safety without inline asserts).
+  // command events (mutually exclusive by state; ACT/PRE/REF bus-access = the sched fire, CAS drains)
+  wire ref_fire   = (state_q == BK_IDLE) & ref_bank_fire;
+  wire act_fire   = (state_q == BK_IDLE) & sched_bank_act_fire & ~ref_fire;
+  wire pre_fire   = (state_q == BK_OPEN) & sched_bank_pre_fire & skid_empty_w;
+  wire cas_push   = (state_q == BK_OPEN) & sched_bank_cas_fire & ~skid_full;
+  wire cas_drain  = (state_q == BK_OPEN) & ~skid_empty_w & (tccd_cnt == '0)
+                  & rank_bank_turn_ok & rank_bank_dfi_gnt;
 
-  // timing counters: load on the triggering command, free-run down. can_* = (counter == 0) & state ok.
-  // TODO: trcd on ACT; trp on PRE; tras/trc on ACT; tcas2pre on CAS (tRTP if RD, tWR_eff if WR);
-  //       tccd on skid drain. Widths are the rmc_timing_t field widths (all <= 8b).
+  // next skid write pointer (wrap at SKID_DEPTH)
+  wire [SKD_PW-1:0] wptr_nxt = (skid_wptr == SKD_PW'(SKID_DEPTH-1)) ? '0 : skid_wptr + 1'b1;
+  wire [SKD_PW-1:0] rptr_nxt = (skid_rptr == SKD_PW'(SKID_DEPTH-1)) ? '0 : skid_rptr + 1'b1;
 
-  // open-row latch: set open_row on ACT, open_row_valid at ACTING->OPEN (tRCD elapsed), clear on PRE.
-  // TODO.
+  // ---- sequential: FSM + timing counters + open-row + run-cap + CAS skid ----
+  always_ff @(posedge mclk or negedge mrstn) begin
+    if (!mrstn) begin
+      state_q <= BK_IDLE; open_row_q <= '0; open_row_valid_q <= 1'b0;
+      trcd_cnt <= '0; trp_cnt <= '0; tras_cnt <= '0; trc_cnt <= '0;
+      tcas2pre_cnt <= '0; tccd_cnt <= '0; tref_cnt <= '0; streak_q <= '0;
+      skid_cnt <= '0; skid_wptr <= '0; skid_rptr <= '0;
+    end else begin
+      // free-running down-counters (a load below overrides)
+      if (trcd_cnt     != '0) trcd_cnt     <= trcd_cnt     - 8'd1;
+      if (trp_cnt      != '0) trp_cnt      <= trp_cnt      - 8'd1;
+      if (tras_cnt     != '0) tras_cnt     <= tras_cnt     - 8'd1;
+      if (trc_cnt      != '0) trc_cnt      <= trc_cnt      - 8'd1;
+      if (tcas2pre_cnt != '0) tcas2pre_cnt <= tcas2pre_cnt - 8'd1;
+      if (tccd_cnt     != '0) tccd_cnt     <= tccd_cnt     - 8'd1;
+      if (tref_cnt     != '0) tref_cnt     <= tref_cnt     - 10'd1;
 
-  // run-cap: streak++ on each CAS drained to this open page; reset on ACT/PRE (page change). Trip when
-  // streak >= csr_run_cap (and csr_run_cap != 0) -> hold can_cas so an older ACT/PRE wins at the sched.
-  // TODO.
+      // CAS skid push/pop
+      if (cas_push) begin
+        skid_q[skid_wptr] <= '{is_wr:   sched_bank_cas_is_wr,
+                               ap:      sched_bank_cas_ap,
+                               rob_idx: sched_bank_cas_rob_idx,
+                               slot:    sched_bank_cas_slot,
+                               col:     sched_bank_cas_col};
+        skid_wptr <= wptr_nxt;
+      end
+      if (cas_drain) skid_rptr <= rptr_nxt;
+      unique case ({cas_push, cas_drain})
+        2'b10:   skid_cnt <= skid_cnt + 1'b1;
+        2'b01:   skid_cnt <= skid_cnt - 1'b1;
+        default: skid_cnt <= skid_cnt;      // idle or simultaneous push+drain
+      endcase
 
-  // CAS skid: push on sched_bank_cas_fire (slot already recycled in the cam); drain head -> DFI when
-  // rank_bank_dfi_gnt & tccd met & turn_ok. skid_empty = (skid_cnt == 0). PRE gated on skid_empty.
-  // TODO.
+      // run-cap streak: +1 per drained CAS, reset on a new ACT (page change)
+      if (act_fire)       streak_q <= '0;
+      else if (cas_drain) streak_q <= (&streak_q) ? streak_q : streak_q + 1'b1;
 
-  // PRE want: open & ~cam_bank_cas_pending & cam_bank_blocked_miss, OR run-cap tripped, OR ref_pending.
-  // Qualified by can_pre (tRAS/tRTP/tWR met) & skid_empty. Raised to the sched; sched issues PRE.
-  // TODO.
+      // CAS drain loads the post-CAS timers (next-drain pacing + the CAS->PRE constraint)
+      if (cas_drain) begin
+        tccd_cnt     <= 8'(timing.t_ccd_l);
+        tcas2pre_cnt <= head.is_wr ? 8'(timing.t_wr_eff) : 8'(timing.t_rtp);
+      end
 
-  // DFI drive: present the FSM's current command (ACT/PRE/REFsb from the FSM, CAS from the skid head)
-  // when granted; carry row/col/ap/payload. TODO.
+      // FSM + open-row
+      unique case (state_q)
+        BK_IDLE: begin
+          if (ref_fire) begin
+            state_q  <= BK_MAINTING;
+            tref_cnt <= timing.t_rfcsb;
+          end else if (act_fire) begin
+            state_q         <= BK_ACTING;
+            open_row_q      <= sched_bank_act_row;
+            open_row_valid_q<= 1'b0;             // valid only once tRCD elapses
+            trcd_cnt        <= 8'(timing.t_rcd);
+            tras_cnt        <= 8'(timing.t_ras);
+            trc_cnt         <= 8'(timing.t_rc);
+          end
+        end
+        BK_ACTING: if (trcd_cnt <= 8'd1) begin
+            state_q          <= BK_OPEN;
+            open_row_valid_q <= 1'b1;
+          end
+        BK_OPEN: if (pre_fire) begin
+            state_q          <= BK_PREING;
+            open_row_valid_q <= 1'b0;
+            trp_cnt          <= 8'(timing.t_rp);
+          end
+        BK_PREING:   if (trp_cnt  <= 8'd1) state_q <= BK_IDLE;
+        BK_MAINTING: if (tref_cnt <= 10'd1) state_q <= BK_IDLE;
+        default:     state_q <= BK_IDLE;
+      endcase
+    end
+  end
 
-  // STUB outputs (skeleton: tie to defaults so it elaborates; replaced by the logic above)
+  // ---- combinational outputs ----
+  // scoreboard feedback to the cam (per-bank can_*). can_cas also carries the run-cap hold.
   assign bank_cam_open_row       = open_row_q;
   assign bank_cam_open_row_valid = open_row_valid_q;
   assign bank_cam_idle           = (state_q == BK_IDLE);
-  assign bank_cam_can_act        = 1'b0;
-  assign bank_cam_can_cas        = 1'b0;
-  assign bank_cam_can_pre        = 1'b0;
+  assign bank_cam_can_act        = (state_q == BK_IDLE) & (trp_cnt == '0) & (trc_cnt == '0)
+                                 & rank_bank_rrd_ok & ~ref_bank_pending;
+  assign bank_cam_can_cas        = (state_q == BK_OPEN) & ~skid_full & ~runcap_trip;
+  assign bank_cam_can_pre        = (state_q == BK_OPEN) & (tras_cnt == '0) & (tcas2pre_cnt == '0);
   assign bank_cam_maint_pending  = ref_bank_pending;
-  assign bank_sched_pre_want     = 1'b0;
-  assign bank_dfi_cmd_valid      = 1'b0;
-  assign bank_dfi_cmd            = CMD_NOP;
-  assign bank_dfi_row            = '0;
-  assign bank_dfi_col            = '0;
-  assign bank_dfi_ap             = 1'b0;
-  assign bank_dfi_rob_idx        = '0;
-  assign bank_dfi_slot           = '0;
-  assign bank_skid_empty         = (skid_cnt == '0);
+
+  // PRE want (bank owns the PRE decision): open, skid empty, timing met, and a reason.
+  assign bank_sched_pre_want = (state_q == BK_OPEN) & skid_empty_w & bank_cam_can_pre
+                             & ((~cam_bank_cas_pending & cam_bank_blocked_miss) | runcap_trip | ref_bank_pending);
+
+  // DFI command drive: ACT/PRE/REF on their fire cycle, CAS from the skid head on drain.
+  always_comb begin
+    bank_dfi_cmd_valid = 1'b0;
+    bank_dfi_cmd       = CMD_NOP;
+    bank_dfi_row       = '0;
+    bank_dfi_col       = '0;
+    bank_dfi_ap        = 1'b0;
+    bank_dfi_rob_idx   = '0;
+    bank_dfi_slot      = '0;
+    if (act_fire) begin
+      bank_dfi_cmd_valid = 1'b1; bank_dfi_cmd = CMD_ACT; bank_dfi_row = sched_bank_act_row;
+    end else if (ref_fire) begin
+      bank_dfi_cmd_valid = 1'b1; bank_dfi_cmd = CMD_REFSB;
+    end else if (pre_fire) begin
+      bank_dfi_cmd_valid = 1'b1; bank_dfi_cmd = CMD_PRE;
+    end else if (cas_drain) begin
+      bank_dfi_cmd_valid = 1'b1;
+      bank_dfi_cmd       = head.is_wr ? CMD_WR : CMD_RD;
+      bank_dfi_col       = head.col;
+      bank_dfi_ap        = head.ap;
+      bank_dfi_rob_idx   = head.rob_idx;
+      bank_dfi_slot      = head.slot;
+    end
+  end
+
+  assign bank_skid_empty = skid_empty_w;
 
 endmodule : rmc_mc_bank
