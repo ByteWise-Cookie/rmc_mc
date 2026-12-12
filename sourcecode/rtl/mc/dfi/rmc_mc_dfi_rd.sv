@@ -10,7 +10,7 @@
 
 module rmc_mc_dfi_rd import rmc_cfg_pkg::*; import rmc_mc_timing_pkg::*; #(
   parameter  int G         = 1,                        // DFI gear
-  parameter  int PH_DATA_W = 2 * DDR_CHANNEL_W,        // per-phase read data (2 beats x channel)
+  parameter  int PH_DATA_W = 2 * DQ_W,        // per-phase read data (2 beats x channel)
   localparam int N_CS      = N_RANKS,
   localparam int LINE_BITS = PKT_BYTES * 8,            // 512 b = one 64 B line (RD-SRAM entry)
   localparam int N_RDB     = CFG_N_RDB,               // RD-SRAM slots this channel

@@ -13,7 +13,7 @@
 module rmc_mc_dfi_top import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timing_pkg::*; #(
   parameter  int G         = 1,                         // DFI gear (phases per mclk)
   parameter  int CA_W      = 14,
-  parameter  int PH_DATA_W = 2 * DDR_CHANNEL_W,
+  parameter  int PH_DATA_W = 2 * DQ_W,
   localparam int N_CS      = N_RANKS,
   localparam int PH_MASK_W = PH_DATA_W / 8,
   localparam int LINE_BITS = PKT_BYTES * 8,
