@@ -50,26 +50,26 @@ module rmc_mc_dfi_wr import rmc_cfg_pkg::*; import rmc_mc_timing_pkg::*; #(
   output logic                         wr_done
 );
 
-  // GEAR-1 fill: one data phase per mclk. BEATS = BL/2 phases of a line stream out over BEATS mclks
-  // on phase 0. Multi-gear (G phases/mclk, G beats per step) is the NEXT step; at G>1 upper phases 0.
-  localparam int BCNT_W = (BEATS > 1) ? $clog2(BEATS) : 1;
+  // GEAR-general fill: emit G data phases per mclk (p0..p(G-1)) from the line, over BEATS/G mclks.
+  // base = beat index of this mclk's first phase; phase p drives beat (base+p) while < BEATS.
+  localparam int BASE_W = $clog2(BEATS+1);     // 0..BEATS
 
   typedef enum logic [1:0] { W_IDLE, W_WAIT, W_BURST } wr_state_e;
   wr_state_e             state_q;
-  logic [7:0]            wr_tap_q;      // launch -> first wrdata beat countdown (tphy_wrlat, in mclk @ gear-1)
-  logic [BCNT_W-1:0]     burst_cnt_q;   // remaining data beats (BEATS-1 .. 0)
+  logic [7:0]            wr_tap_q;      // launch -> first wrdata beat countdown (tphy_wrlat, mclk units)
+  logic [BASE_W-1:0]     base_q;        // first-phase beat index this mclk
   logic                  fetch_q;       // WD-SRAM read issued last cycle; latch rdata this cycle
   logic [LINE_BITS-1:0]  wr_data_q;     // latched line from WD-SRAM
   logic [LINE_BYTES-1:0] wr_mask_q;
   logic [RANK_W-1:0]     wr_rank_q;
 
-  wire launch = (state_q == W_IDLE) & sched_wr_launch;
+  wire launch   = (state_q == W_IDLE) & sched_wr_launch;
   wire bursting = (state_q == W_BURST);
-  wire [BCNT_W-1:0] beat = BCNT_W'(BEATS-1) - burst_cnt_q;   // 0..BEATS-1 across the burst
+  wire last_mclk = bursting & ((base_q + BASE_W'(G)) >= BASE_W'(BEATS));   // this mclk covers the last beat
 
   always_ff @(posedge mclk or negedge mrstn) begin
     if (!mrstn) begin
-      state_q <= W_IDLE; wr_tap_q <= '0; burst_cnt_q <= '0; fetch_q <= 1'b0;
+      state_q <= W_IDLE; wr_tap_q <= '0; base_q <= '0; fetch_q <= 1'b0;
       wr_data_q <= '0; wr_mask_q <= '0; wr_rank_q <= '0;
     end else begin
       fetch_q <= launch;                         // data valid the cycle after the read is issued
@@ -77,15 +77,15 @@ module rmc_mc_dfi_wr import rmc_cfg_pkg::*; import rmc_mc_timing_pkg::*; #(
       unique case (state_q)
         W_IDLE: if (sched_wr_launch) begin
                   wr_rank_q <= sched_wr_rank;
-                  wr_tap_q  <= tphy_wrlat;        // TODO: fold the tphy_wrdata en->data lead + sub-mclk phase offset
+                  wr_tap_q  <= tphy_wrlat;        // TODO: tphy_wrdata en->data lead + sub-mclk phase offset
                   state_q   <= W_WAIT;
                 end
         W_WAIT: if (wr_tap_q <= 8'd1) begin
-                  burst_cnt_q <= BCNT_W'(BEATS-1);
-                  state_q     <= W_BURST;
+                  base_q  <= '0;
+                  state_q <= W_BURST;
                 end else wr_tap_q <= wr_tap_q - 8'd1;
-        W_BURST: if (burst_cnt_q == '0) state_q <= W_IDLE;
-                 else                    burst_cnt_q <= burst_cnt_q - 1'b1;
+        W_BURST: if (last_mclk) state_q <= W_IDLE;
+                 else           base_q  <= base_q + BASE_W'(G);
         default: state_q <= W_IDLE;
       endcase
     end
@@ -95,24 +95,27 @@ module rmc_mc_dfi_wr import rmc_cfg_pkg::*; import rmc_mc_timing_pkg::*; #(
   assign wd_sram_ren   = launch;
   assign wd_sram_raddr = sched_wr_ptr;
 
-  // phase-0 data slice for this beat; upper phases 0 (multi-gear TODO: drive G beats across p0..p(G-1))
-  // TODO (subchannel map): PH_DATA_W = 2*DQ_W = one 32b subchannel x 2 beats; confirm whether the
-  //   channel's two subchannels pack into one phase (then PH_DATA_W doubles) before second-subch use.
-  logic [PH_DATA_W-1:0] wr_beat_data;
-  logic [PH_MASK_W-1:0] wr_beat_mask;
-  logic [N_CS-1:0]      wr_cs0;
+  // per-phase data slices (phase p -> beat base+p). TODO (subchannel map): PH_DATA_W = 2*DQ_W = one 32b
+  // subchannel x 2 beats; confirm whether the channel's two subchannels pack into one phase before 2nd use.
   always_comb begin
-    wr_beat_data = wr_data_q[beat*PH_DATA_W +: PH_DATA_W];
-    wr_beat_mask = wr_mask_q[beat*PH_MASK_W +: PH_MASK_W];
-    wr_cs0       = '0;
-    if (bursting) wr_cs0[wr_rank_q] = 1'b1;
+    dfi_wrdata_en   = '0;
+    dfi_wrdata      = '0;
+    dfi_wrdata_mask = '0;
+    dfi_wrdata_cs   = '0;
+    if (bursting) begin
+      for (int p = 0; p < G; p++) begin
+        automatic int unsigned bi = base_q + p;
+        if (bi < BEATS) begin
+          dfi_wrdata_en  [p]                         = 1'b1;
+          dfi_wrdata     [p*PH_DATA_W +: PH_DATA_W]  = wr_data_q[bi*PH_DATA_W +: PH_DATA_W];
+          dfi_wrdata_mask[p*PH_MASK_W +: PH_MASK_W]  = wr_mask_q[bi*PH_MASK_W +: PH_MASK_W];
+          dfi_wrdata_cs  [p*N_CS + wr_rank_q]        = 1'b1;    // active-high rank one-hot on this phase
+        end
+      end
+    end
   end
 
-  assign dfi_wrdata_en   = {{(G-1){1'b0}}, bursting};
-  assign dfi_wrdata      = {{((G-1)*PH_DATA_W){1'b0}}, (bursting ? wr_beat_data : '0)};
-  assign dfi_wrdata_mask = {{((G-1)*PH_MASK_W){1'b0}}, (bursting ? wr_beat_mask : '0)};
-  assign dfi_wrdata_cs   = {{((G-1)*N_CS){1'b0}}, wr_cs0};
-  assign wr_busy         = (state_q != W_IDLE);
-  assign wr_done         = bursting & (burst_cnt_q == '0);
+  assign wr_busy = (state_q != W_IDLE);
+  assign wr_done = last_mclk;
 
 endmodule : rmc_mc_dfi_wr
