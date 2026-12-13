@@ -140,6 +140,10 @@ module rmc_mc_rank_d_abr_fv import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; #(
   `COVER(c_cas_pre,   c0_cas && c1_pre);
   `COVER(c_xrank,     dfi_cmd0_valid && dfi_cmd1_valid && (dfi_cmd0_rank != dfi_cmd1_rank));
   `COVER(c_cabusy,    dfi_sched_ca_busy && (|cas_valid));
+  // per-gear: co-issue reachable at 1:4 and 1:2; gear 1:1 issues a single command (no filler)
+  `COVER(c_coissue_g4, (csr_gear == 2'd2) && dfi_cmd0_valid && dfi_cmd1_valid);
+  `COVER(c_coissue_g2, (csr_gear == 2'd1) && dfi_cmd0_valid && dfi_cmd1_valid);
+  `COVER(c_single_g1,  (csr_gear == 2'd0) && dfi_cmd0_valid && !dfi_cmd1_valid);
 
 `undef ASSERT
 `undef COVER
