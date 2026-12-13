@@ -1,0 +1,31 @@
+# rmc_mc_req_sched formal run. Run from fv/:  make reqsched [T=<task>]
+#   Dumb fixed-priority picker: one cmd/cycle, grant+ca_busy gating, CAS>ACT>PRE, dir grouping, slot free.
+
+[tasks]
+bmc    bmc
+prove  prove
+cover  cover
+
+[options]
+prove: mode prove
+bmc:   mode bmc
+bmc:   depth 14
+cover: mode cover
+cover: depth 14
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+plugin -i slang
+read_slang --top rmc_mc_req_sched --no-implicit-memories -D FORMAL rmc_cfg_pkg.sv rmc_cmd_pkg.sv rmc_mc_timing_pkg.sv rmc_mc_req_sched.sv rmc_mc_req_sched_fv.sv rmc_mc_req_sched_bind.sv
+prep -top rmc_mc_req_sched
+async2sync
+
+[files]
+../sourcecode/rtl/pkg/rmc_cfg_pkg.sv
+../sourcecode/rtl/pkg/rmc_cmd_pkg.sv
+../sourcecode/rtl/pkg/rmc_mc_timing_pkg.sv
+../sourcecode/rtl/mc/rmc_mc_req_sched.sv
+mc/rmc_mc_req_sched/rmc_mc_req_sched_fv.sv
+mc/rmc_mc_req_sched/rmc_mc_req_sched_bind.sv
