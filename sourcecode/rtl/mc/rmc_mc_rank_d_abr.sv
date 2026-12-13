@@ -54,27 +54,54 @@ module rmc_mc_rank_d_abr import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rm
   logic [RANK_W-1:0]  rr_ptr_q;      // round-robin pointer (fairness between ranks)
   logic [RANK_W-1:0]  last_rank_q;   // last rank actually granted (for tRTRS accounting / status)
 
-  // ---- logic (TODO, no bodies yet) ----
+  // ---- eligibility + pick ----
+  logic [NRK-1:0]     elig;          // rank r has a command that may drive the shared bus this cycle
+  logic               found;         // some rank was granted
+  logic [RANK_W-1:0]  gr_idx;        // granted rank index
 
-  // eligibility per rank r:
-  //   elig[r] = sched_abr_req[r] & ( (class[r] != CAS)                              // ACT/PRE: CA only
-  //                                | (sched_abr_req_is_wr[r] ? fab_dq_can_wr[r]     // CAS: needs DQ free +
-  //                                                         : fab_dq_can_rd[r]) )  //   handoff clear
-  //            & ~fab_dq_busy_for_cas;   // a CAS also needs the DQ not mid-burst
-  // pick: one-hot among elig[], round-robin from rr_ptr_q (so neither rank starves); CA is 1 cmd/CK so the
-  //   grant is at most one bit. advance rr_ptr_q past the granted rank; latch last_rank_q on a grant.
-  // abr_idle = ~|sched_abr_req. TODO: drive abr_sched_grant from the pick.
+  // eligibility: ACT/PRE need only the CA bus; a CAS also needs its DQ handoff clear (tRTRS + rd/wr
+  // turnaround + bus free) which the fabric precomputes per rank in fab_dq_can_rd/wr (and fab_dq_busy,
+  // redundant with those but kept as the explicit mid-burst guard).
+  always_comb begin
+    for (int r = 0; r < NRK; r++) begin
+      logic is_cas, cas_ok;
+      is_cas = (sched_abr_req_class[r] == CMD_RD) || (sched_abr_req_class[r] == CMD_WR);
+      cas_ok = (sched_abr_req_is_wr[r] ? fab_dq_can_wr[r] : fab_dq_can_rd[r]) & ~fab_dq_busy;
+      elig[r] = sched_abr_req[r] & (is_cas ? cas_ok : 1'b1);
+    end
+  end
 
-  // STUB outputs (skeleton: no grant until filled — safe, nothing issues)
-  assign abr_sched_grant = '0;
-  assign abr_last_rank   = last_rank_q;
-  assign abr_idle        = ~|sched_abr_req;
+  // round-robin: first eligible rank at/after rr_ptr_q wins (CA bus = 1 command/CK -> one-hot grant).
+  always_comb begin
+    abr_sched_grant = '0;
+    gr_idx          = '0;
+    found           = 1'b0;
+    for (int i = 0; i < NRK; i++) begin
+      int s;
+      s = int'(rr_ptr_q) + i;
+      if (s >= NRK) s -= NRK;                 // circular from the pointer
+      if (elig[s] && !found) begin
+        abr_sched_grant[s] = 1'b1;
+        gr_idx             = RANK_W'(s);
+        found              = 1'b1;
+      end
+    end
+  end
 
-  // keep state regs defined (reset only; updated by the TODO logic)
+  assign abr_last_rank = last_rank_q;
+  assign abr_idle      = ~|sched_abr_req;
+
+  // advance the round-robin pointer past the granted rank; latch the granted rank for tRTRS/status.
   always_ff @(posedge mclk or negedge mrstn) begin
     if (!mrstn) begin
       rr_ptr_q    <= '0;
       last_rank_q <= '0;
+    end else if (found) begin
+      int nxt;
+      nxt = int'(gr_idx) + 1;
+      if (nxt >= NRK) nxt -= NRK;
+      rr_ptr_q    <= RANK_W'(nxt);
+      last_rank_q <= gr_idx;
     end
   end
 
