@@ -1,21 +1,15 @@
 // rmc_mc_req_sched.sv
 // Per-rank CANDIDATE EXPORTER (co-issue architecture). One instance per rank; sits between this rank's two
-// request CAMs (read + write) and this rank's 32 bank cells. The cam already does the first-ready +
-// oldest-first half per class (win_cas = oldest ready row-hit, win_act = oldest ready row-miss, win_pre =
-// oldest PRE-eligible). This block no longer collapses them to one command — instead it exports ONE
-// candidate PER CLASS every cycle:
-//   - CAS candidate: direction-resolved (prefer the last-issued direction when both ready), one per rank
-//   - ACT candidate: the oldest ready row-miss
-//   - PRE candidate: cam PRE winner, or a bank asking to precharge itself (bank_sched_pre_want)
-// The per-channel bundle packer (rmc_mc_rank_d_abr) takes both ranks' candidates, picks up to N to fill the
+// request CAMs (read + write) and this rank's 32 bank cells. The cam does the first-ready + oldest-first
+// half per class (win_cas = oldest ready row-hit, win_act = oldest ready row-miss, win_pre = oldest
+// PRE-eligible) and exports each winner's payload. This block exports ONE candidate PER CLASS every cycle:
+//   - CAS: direction-resolved (prefer the last-issued direction when both ready)
+//   - ACT: oldest ready row-miss (prefer the last-issued direction's cam for the pick)
+//   - PRE: cam PRE winner, or a bank asking to precharge itself (bank_sched_pre_want)
+// The per-channel bundle packer (rmc_mc_rank_d_abr) takes both ranks' candidates, packs up to N into the
 // gear bundle, and grants back per class. On a grant this block fires the chosen bank (per class, distinct
-// banks guaranteed by the packer), frees the cam slot (CAS only), and broadcasts a granted ACT to both cams.
-//
-// All timing legality is already folded into the cam's win_* (timing_fab can_* ANDed with page-hit state);
-// cross-bundle/cross-rank DQ legality is the packer's job. This block carries only the direction state.
-//
-// SKELETON: ports grouped by connected block + direction state; candidate derivation, grant-driven fire,
-// cam-free and ACT broadcast are TODO. Outputs tied off so it elaborates (no candidate, no fire).
+// banks guaranteed by the packer), frees the cam slot (CAS only, on the granted direction), and broadcasts a
+// granted ACT to both cams. Only the direction state lives here; all timing legality is upstream in the cam.
 
 module rmc_mc_req_sched import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; #(
   parameter  int RANK_ID  = 0,
@@ -38,10 +32,10 @@ module rmc_mc_req_sched import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; #(
   input  logic [DEPTH-1:0][BANKID_W-1:0] rdcam_bank_id,
   input  logic [BANKID_W-1:0]          rdcam_pre_bank,
   input  logic                         rdcam_pre_valid,
-  input  logic [ROB_IDX_W-1:0]         rdcam_issue_rob_idx,
-  input  logic [SLOT_W-1:0]            rdcam_issue_slot,
-  input  logic [COL_W-1:0]             rdcam_issue_col,
-  input  logic [ROW_W-1:0]             rdcam_issue_row,
+  input  logic [COL_W-1:0]             rdcam_cas_col,       // payload of win_cas
+  input  logic [ROB_IDX_W-1:0]         rdcam_cas_rob_idx,
+  input  logic [SLOT_W-1:0]            rdcam_cas_slot,
+  input  logic [ROW_W-1:0]             rdcam_act_row,       // payload of win_act
   output logic                         sched_rdcam_issue_fire,
   output logic [PTR_W-1:0]             sched_rdcam_issue_ptr,
 
@@ -52,10 +46,10 @@ module rmc_mc_req_sched import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; #(
   input  logic [DEPTH-1:0][BANKID_W-1:0] wrcam_bank_id,
   input  logic [BANKID_W-1:0]          wrcam_pre_bank,
   input  logic                         wrcam_pre_valid,
-  input  logic [ROB_IDX_W-1:0]         wrcam_issue_rob_idx,
-  input  logic [SLOT_W-1:0]            wrcam_issue_slot,
-  input  logic [COL_W-1:0]             wrcam_issue_col,
-  input  logic [ROW_W-1:0]             wrcam_issue_row,
+  input  logic [COL_W-1:0]             wrcam_cas_col,
+  input  logic [ROB_IDX_W-1:0]         wrcam_cas_rob_idx,
+  input  logic [SLOT_W-1:0]            wrcam_cas_slot,
+  input  logic [ROW_W-1:0]             wrcam_act_row,
   output logic                         sched_wrcam_issue_fire,
   output logic [PTR_W-1:0]             sched_wrcam_issue_ptr,
 
@@ -111,56 +105,99 @@ module rmc_mc_req_sched import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; #(
     for (int i = 0; i < DEPTH; i++) if (oh[i]) oh2idx = PTR_W'(i);
   endfunction
 
-  // ---- logic (TODO, no bodies yet) ----
-  // candidate derivation (per class, from the cam winners already computed):
-  //   cas: dir = (rd_cas & wr_cas) ? last_dir_q : (wr_cas ? 1 : 0); pick that cam's win_cas ptr -> bank +
-  //        payload (col/rob/slot); sched_pkr_cas_valid = rd_cas|wr_cas.
-  //   act: oldest ready row-miss; prefer last-dir cam for payload; sched_pkr_act_valid = rd_act|wr_act.
-  //   pre: rd_pre ? rdcam_pre_bank : wr_pre ? wrcam_pre_bank : bank_pre_sel(lowest bank_sched_pre_want);
-  //        sched_pkr_pre_valid = rd_pre|wr_pre|bank_pre_any.
-  // grant-driven fire (packer guarantees distinct banks + bundle legality, so fire = grant directly):
-  //   sched_cas_fire = pkr_sched_cas_grant; sched_act_fire = pkr_sched_act_grant; sched_pre_fire = pkr_sched_pre_grant.
-  //   drive sched_*_bank / payload from the matching candidate.
-  // cam free: on pkr_sched_cas_grant free the winning cam slot (sched_{rd,wr}cam_issue_fire + issue_ptr), on the
-  //   granted CAS's direction side only.
-  // ACT broadcast: on pkr_sched_act_grant set page_hit in both cams (bcast_valid/bank/row).
-  // last_dir_q: update to the CAS direction only on pkr_sched_cas_grant.
+  // ---- per-class availability (cam already picked the oldest ready of each class, per direction) ----
+  logic rd_cas, rd_act, wr_cas, wr_act;
+  assign rd_cas = |rdcam_win_cas;
+  assign rd_act = |rdcam_win_act;
+  assign wr_cas = |wrcam_win_cas;
+  assign wr_act = |wrcam_win_act;
 
-  // STUB outputs (skeleton: no candidate offered, nothing fires)
-  assign sched_rdcam_issue_fire    = 1'b0;
-  assign sched_rdcam_issue_ptr     = '0;
-  assign sched_wrcam_issue_fire    = 1'b0;
-  assign sched_wrcam_issue_ptr     = '0;
-  assign sched_pkr_cas_valid       = 1'b0;
-  assign sched_pkr_cas_bank        = '0;
-  assign sched_pkr_cas_is_wr       = 1'b0;
-  assign sched_pkr_cas_ap          = 1'b0;
-  assign sched_pkr_cas_col         = '0;
-  assign sched_pkr_cas_rob_idx     = '0;
-  assign sched_pkr_cas_slot        = '0;
-  assign sched_pkr_act_valid       = 1'b0;
-  assign sched_pkr_act_bank        = '0;
-  assign sched_pkr_act_row         = '0;
-  assign sched_pkr_pre_valid       = 1'b0;
-  assign sched_pkr_pre_bank        = '0;
-  assign sched_cas_bank            = '0;
-  assign sched_cas_fire            = 1'b0;
-  assign sched_cas_is_wr           = 1'b0;
-  assign sched_cas_ap              = 1'b0;
-  assign sched_act_bank            = '0;
-  assign sched_act_fire            = 1'b0;
-  assign sched_act_row             = '0;
-  assign sched_pre_bank            = '0;
-  assign sched_pre_fire            = 1'b0;
-  assign sched_cam_act_bcast_valid = 1'b0;
-  assign sched_cam_act_bcast_bank  = '0;
-  assign sched_cam_act_bcast_row   = '0;
-  assign sched_idle                = 1'b1;
-  assign sched_last_dir            = last_dir_q;
+  logic [PTR_W-1:0] rd_cas_ptr, wr_cas_ptr, rd_act_ptr, wr_act_ptr;
+  assign rd_cas_ptr = oh2idx(rdcam_win_cas);
+  assign wr_cas_ptr = oh2idx(wrcam_win_cas);
+  assign rd_act_ptr = oh2idx(rdcam_win_act);
+  assign wr_act_ptr = oh2idx(wrcam_win_act);
 
-  // keep state reg defined (reset only; updated by the TODO logic on a granted CAS)
+  // ---- CAS candidate: direction = prefer-last-dir when both ready ----
+  logic cas_avail, cas_dir;
+  assign cas_avail = rd_cas | wr_cas;
+  always_comb begin
+    if      (rd_cas & wr_cas) cas_dir = last_dir_q;
+    else if (wr_cas)          cas_dir = 1'b1;
+    else                      cas_dir = 1'b0;
+  end
+  logic [BANKID_W-1:0] cas_bank;
+  assign cas_bank = cas_dir ? wrcam_bank_id[wr_cas_ptr] : rdcam_bank_id[rd_cas_ptr];
+
+  // ---- ACT candidate: oldest ready row-miss, prefer the last-issued direction's cam ----
+  logic act_avail, act_use_rd;
+  assign act_avail  = rd_act | wr_act;
+  assign act_use_rd = rd_act & (~wr_act | ~last_dir_q);
+  logic [PTR_W-1:0]    act_ptr;
+  logic [BANKID_W-1:0] act_bank;
+  logic [ROW_W-1:0]    act_row;
+  assign act_ptr  = act_use_rd ? rd_act_ptr : wr_act_ptr;
+  assign act_bank = act_use_rd ? rdcam_bank_id[act_ptr] : wrcam_bank_id[act_ptr];
+  assign act_row  = act_use_rd ? rdcam_act_row          : wrcam_act_row;
+
+  // ---- PRE candidate: cam winner (rd then wr), else a bank asking to precharge itself (lowest index) ----
+  logic                bank_pre_any;
+  logic [BANKID_W-1:0] bank_pre_sel;
+  always_comb begin
+    bank_pre_any = 1'b0;
+    bank_pre_sel = '0;
+    for (int b = NBANK-1; b >= 0; b--)
+      if (bank_sched_pre_want[b]) begin bank_pre_any = 1'b1; bank_pre_sel = BANKID_W'(b); end
+  end
+  logic                pre_avail;
+  logic [BANKID_W-1:0] pre_bank;
+  assign pre_avail = rdcam_pre_valid | wrcam_pre_valid | bank_pre_any;
+  assign pre_bank  = rdcam_pre_valid ? rdcam_pre_bank :
+                     wrcam_pre_valid ? wrcam_pre_bank : bank_pre_sel;
+
+  // ---- candidates out to the packer ----
+  assign sched_pkr_cas_valid   = cas_avail;
+  assign sched_pkr_cas_bank    = cas_bank;
+  assign sched_pkr_cas_is_wr   = cas_dir;
+  assign sched_pkr_cas_ap      = 1'b0;                                   // open-page (v1)
+  assign sched_pkr_cas_col     = cas_dir ? wrcam_cas_col     : rdcam_cas_col;
+  assign sched_pkr_cas_rob_idx = cas_dir ? wrcam_cas_rob_idx : rdcam_cas_rob_idx;
+  assign sched_pkr_cas_slot    = cas_dir ? wrcam_cas_slot    : rdcam_cas_slot;
+  assign sched_pkr_act_valid   = act_avail;
+  assign sched_pkr_act_bank    = act_bank;
+  assign sched_pkr_act_row     = act_row;
+  assign sched_pkr_pre_valid   = pre_avail;
+  assign sched_pkr_pre_bank    = pre_bank;
+
+  // ---- grant-driven bank fire (packer guarantees legality + distinct banks, so fire = grant) ----
+  assign sched_cas_bank = cas_bank;
+  assign sched_cas_fire = pkr_sched_cas_grant;
+  assign sched_cas_is_wr= cas_dir;
+  assign sched_cas_ap   = 1'b0;
+  assign sched_act_bank = act_bank;
+  assign sched_act_fire = pkr_sched_act_grant;
+  assign sched_act_row  = act_row;
+  assign sched_pre_bank = pre_bank;
+  assign sched_pre_fire = pkr_sched_pre_grant;
+
+  // ---- free the cam slot: only a granted CAS retires its entry, on the granted direction side ----
+  assign sched_rdcam_issue_fire = pkr_sched_cas_grant & ~cas_dir;
+  assign sched_wrcam_issue_fire = pkr_sched_cas_grant &  cas_dir;
+  assign sched_rdcam_issue_ptr  = rd_cas_ptr;
+  assign sched_wrcam_issue_ptr  = wr_cas_ptr;
+
+  // ---- ACT broadcast: set page_hit on the newly opened row in both cams, on a granted ACT ----
+  assign sched_cam_act_bcast_valid = pkr_sched_act_grant;
+  assign sched_cam_act_bcast_bank  = act_bank;
+  assign sched_cam_act_bcast_row   = act_row;
+
+  assign sched_idle     = ~(cas_avail | act_avail | pre_avail);
+  assign sched_last_dir = last_dir_q;
+
+  // ---- direction state: updates only on a granted CAS ----
   always_ff @(posedge mclk or negedge mrstn) begin
-    if (!mrstn) last_dir_q <= 1'b0;
+    if (!mrstn)                   last_dir_q <= 1'b0;
+    else if (pkr_sched_cas_grant) last_dir_q <= cas_dir;
   end
 
 endmodule : rmc_mc_req_sched

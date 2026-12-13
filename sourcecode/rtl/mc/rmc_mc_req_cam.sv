@@ -113,6 +113,12 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
   output logic [COL_W-1:0]             cam_sched_issue_col,
   output logic [ROW_W-1:0]             cam_sched_issue_row,   // for an ACT pick
 
+  // per-class candidate payload (co-issue: the sched reads the win_cas AND win_act entries the SAME cycle)
+  output logic [COL_W-1:0]             cam_sched_cas_col,     // col of win_cas
+  output logic [ROB_IDX_W-1:0]         cam_sched_cas_rob_idx, // rob_idx of win_cas
+  output logic [SLOT_W-1:0]            cam_sched_cas_slot,    // data-SRAM slot of win_cas
+  output logic [ROW_W-1:0]             cam_sched_act_row,     // row of win_act
+
   // status
   output logic                         cam_full,
   output logic                         cam_idle
@@ -239,6 +245,23 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
   logic [META_W-1:0] issue_meta;
   assign issue_meta = meta_q[sched_cam_issue_ptr];
 
+  // per-class candidate payload: one-hot OR-select of the win_cas / win_act entries (win_* are one-hot0)
+  logic [COL_W-1:0]     cas_col_oh;
+  logic [ROB_IDX_W-1:0] cas_rob_oh;
+  logic [SLOT_W-1:0]    cas_slot_oh;
+  logic [ROW_W-1:0]     act_row_oh;
+  always_comb begin
+    cas_col_oh = '0; cas_rob_oh = '0; cas_slot_oh = '0; act_row_oh = '0;
+    for (int i = 0; i < DEPTH; i++) begin
+      if (win_cas[i]) begin
+        cas_col_oh  |= f_col(line_q[i]);
+        cas_rob_oh  |= meta_q[i][META_W-1 -: ROB_IDX_W];
+        cas_slot_oh |= meta_q[i][SLOT_W-1:0];
+      end
+      if (win_act[i]) act_row_oh |= f_row(line_q[i]);
+    end
+  end
+
   // sequential: intake write + bank decode, ACT-broadcast page_hit update, issue drain, age matrix
   always_ff @(posedge mclk or negedge mrstn) begin
     if (!mrstn) begin
@@ -293,6 +316,10 @@ module rmc_mc_req_cam import rmc_cfg_pkg::*; #(
   assign cam_sched_issue_slot    = issue_meta[SLOT_W-1:0];
   assign cam_sched_issue_col     = f_col(line_q[sched_cam_issue_ptr]);
   assign cam_sched_issue_row     = f_row(line_q[sched_cam_issue_ptr]);
+  assign cam_sched_cas_col       = cas_col_oh;
+  assign cam_sched_cas_rob_idx   = cas_rob_oh;
+  assign cam_sched_cas_slot      = cas_slot_oh;
+  assign cam_sched_act_row       = act_row_oh;
   assign cam_full                = &valid_q;
   assign cam_idle                = ~|valid_q;
 
