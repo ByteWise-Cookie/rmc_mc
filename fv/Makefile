@@ -20,8 +20,9 @@ SBY_bank   := mc/rmc_mc_bank/rmc_mc_bank.sby
 SBY_dficmd := mc/rmc_mc_dfi_cmd/rmc_mc_dfi_cmd.sby
 SBY_dfiwr  := mc/rmc_mc_dfi_wr/rmc_mc_dfi_wr.sby
 SBY_dfird  := mc/rmc_mc_dfi_rd/rmc_mc_dfi_rd.sby
+SBY_timingfab := mc/rmc_mc_timing_fab/rmc_mc_timing_fab.sby
 
-MODULES := reqcam bank dficmd dfiwr dfird
+MODULES := reqcam bank dficmd dfiwr dfird timingfab
 
 .PHONY: all $(MODULES) traces wave clean
 all: $(MODULES)
