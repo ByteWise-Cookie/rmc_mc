@@ -6,7 +6,10 @@ g1_bmc    g1 bmc
 g1_prove  g1 prove
 g1_cover  g1 cover
 g2_bmc    g2 bmc
+g2_prove  g2 prove
+g2_cover  g2 cover
 g4_bmc    g4 bmc
+g4_prove  g4 prove
 g4_cover  g4 cover
 
 [options]
