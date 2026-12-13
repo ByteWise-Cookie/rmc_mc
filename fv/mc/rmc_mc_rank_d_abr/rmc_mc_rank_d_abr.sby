@@ -1,0 +1,31 @@
+# rmc_mc_rank_d_abr formal run. Run from fv/:  make rankabr [T=<task>]
+#   Cross-rank bus arbiter: one-hot grant, grant->eligible, CAS DQ-gated, progress, round-robin advance.
+
+[tasks]
+bmc    bmc
+prove  prove
+cover  cover
+
+[options]
+prove: mode prove
+bmc:   mode bmc
+bmc:   depth 16
+cover: mode cover
+cover: depth 16
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+plugin -i slang
+read_slang --top rmc_mc_rank_d_abr --no-implicit-memories -D FORMAL rmc_cfg_pkg.sv rmc_cmd_pkg.sv rmc_mc_timing_pkg.sv rmc_mc_rank_d_abr.sv rmc_mc_rank_d_abr_fv.sv rmc_mc_rank_d_abr_bind.sv
+prep -top rmc_mc_rank_d_abr
+async2sync
+
+[files]
+../sourcecode/rtl/pkg/rmc_cfg_pkg.sv
+../sourcecode/rtl/pkg/rmc_cmd_pkg.sv
+../sourcecode/rtl/pkg/rmc_mc_timing_pkg.sv
+../sourcecode/rtl/mc/rmc_mc_rank_d_abr.sv
+mc/rmc_mc_rank_d_abr/rmc_mc_rank_d_abr_fv.sv
+mc/rmc_mc_rank_d_abr/rmc_mc_rank_d_abr_bind.sv
