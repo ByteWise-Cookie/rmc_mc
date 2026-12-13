@@ -1,13 +1,10 @@
 # rmc_mc_bank formal run. Run from fv/:  make bank [T=<task>]
-#   s2    SKID_DEPTH 2 (default). RTL is a skeleton: only the safety invariants are live; prove/bmc
-#         pass vacuously until the FSM/counter/skid logic lands (see fv/TODO.md).
-#   s4    SKID_DEPTH 4 — exercises the deeper skid once filled.
+# State-only cell: open-row latch + run-cap page streak. The fabric owns timing, the packer owns issue.
 
 [tasks]
-s2_bmc    s2 bmc
-s2_prove  s2 prove
-s2_cover  s2 cover
-s4_bmc    s4 bmc
+bmc
+prove
+cover
 
 [options]
 prove: mode prove
@@ -21,15 +18,13 @@ smtbmc bitwuzla
 
 [script]
 plugin -i slang
-s2: read_slang --top rmc_mc_bank --no-implicit-memories -D FORMAL -G SKID_DEPTH=2 rmc_cfg_pkg.sv rmc_cmd_pkg.sv rmc_mc_timing_pkg.sv rmc_mc_bank.sv rmc_mc_bank_fv.sv rmc_mc_bank_bind.sv
-s4: read_slang --top rmc_mc_bank --no-implicit-memories -D FORMAL -G SKID_DEPTH=4 rmc_cfg_pkg.sv rmc_cmd_pkg.sv rmc_mc_timing_pkg.sv rmc_mc_bank.sv rmc_mc_bank_fv.sv rmc_mc_bank_bind.sv
+read_slang --top rmc_mc_bank --no-implicit-memories -D FORMAL rmc_cfg_pkg.sv rmc_cmd_pkg.sv rmc_mc_bank.sv rmc_mc_bank_fv.sv rmc_mc_bank_bind.sv
 prep -top rmc_mc_bank
 async2sync
 
 [files]
 ../sourcecode/rtl/pkg/rmc_cfg_pkg.sv
 ../sourcecode/rtl/pkg/rmc_cmd_pkg.sv
-../sourcecode/rtl/pkg/rmc_mc_timing_pkg.sv
 ../sourcecode/rtl/mc/rmc_mc_bank.sv
 mc/rmc_mc_bank/rmc_mc_bank_fv.sv
 mc/rmc_mc_bank/rmc_mc_bank_bind.sv

@@ -97,7 +97,7 @@ module rmc_mc_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
 
   // ---- per-rank bank-state aggregates ----
   logic [NRK-1:0][NBANK-1:0][ROW_W-1:0] bk_open_row;
-  logic [NRK-1:0][NBANK-1:0]            bk_open_valid, bk_maint_pending, bk_pre_want;
+  logic [NRK-1:0][NBANK-1:0]            bk_open_valid, bk_maint_pending, bk_pre_want, bk_cas_hold;
 
   // ---- cam outputs (per rank, per direction 0=rd 1=wr) ----
   logic [NRK-1:0][1:0][DEPTH-1:0]             cm_win_cas, cm_win_act, cm_win_pre;
@@ -175,7 +175,7 @@ module rmc_mc_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
         .cam_cmpl_line (cmpl_line[r][0]), .cam_cmpl_ts (cmpl_ts[r][0]),
         .cmpl_cam_valid (cmpl_valid[r][1]), .cmpl_cam_bank_id (cmpl_bank_id[r][1]),
         .cmpl_cam_line (cmpl_line[r][1]), .cmpl_cam_ts (cmpl_ts[r][1]),
-        .sb_cam_can_act (tf_can_act[r]), .sb_cam_can_cas (tf_can_cas_rd[r]), .sb_cam_can_pre (tf_can_pre[r]),
+        .sb_cam_can_act (tf_can_act[r]), .sb_cam_can_cas (tf_can_cas_rd[r] & ~bk_cas_hold[r]), .sb_cam_can_pre (tf_can_pre[r]),
         .bgsb_cam_can_act ('1), .bgsb_cam_can_cas ('1), .rsb_cam_can_act (1'b1), .rsb_cam_can_cas (1'b1),
         .sched_cam_open_row (bk_open_row[r]), .sched_cam_open_row_valid (bk_open_valid[r]),
         .sched_cam_act_bcast_valid (s_bcast_valid[r]), .sched_cam_act_bcast_bank (s_bcast_bank[r]),
@@ -204,7 +204,7 @@ module rmc_mc_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
         .cam_cmpl_line (cmpl_line[r][1]), .cam_cmpl_ts (cmpl_ts[r][1]),
         .cmpl_cam_valid (cmpl_valid[r][0]), .cmpl_cam_bank_id (cmpl_bank_id[r][0]),
         .cmpl_cam_line (cmpl_line[r][0]), .cmpl_cam_ts (cmpl_ts[r][0]),
-        .sb_cam_can_act (tf_can_act[r]), .sb_cam_can_cas (tf_can_cas_wr[r]), .sb_cam_can_pre (tf_can_pre[r]),
+        .sb_cam_can_act (tf_can_act[r]), .sb_cam_can_cas (tf_can_cas_wr[r] & ~bk_cas_hold[r]), .sb_cam_can_pre (tf_can_pre[r]),
         .bgsb_cam_can_act ('1), .bgsb_cam_can_cas ('1), .rsb_cam_can_act (1'b1), .rsb_cam_can_cas (1'b1),
         .sched_cam_open_row (bk_open_row[r]), .sched_cam_open_row_valid (bk_open_valid[r]),
         .sched_cam_act_bcast_valid (s_bcast_valid[r]), .sched_cam_act_bcast_bank (s_bcast_bank[r]),
@@ -226,19 +226,13 @@ module rmc_mc_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
       // ---- bank state cells (32) ----
       for (b = 0; b < NBANK; b++) begin : g_bank
         rmc_mc_bank #(.BANK_ID (b)) u_bank (
-          .mclk (mclk), .mrstn (mrstn), .timing (timing), .csr_run_cap (csr_run_cap),
+          .mclk (mclk), .mrstn (mrstn), .csr_run_cap (csr_run_cap),
           // per-class fire, demuxed to this bank
           .sched_bank_act_fire (sf_act_fire[r] & (sf_act_bank[r] == BANKID_W'(b))),
           .sched_bank_act_row  (sf_act_row[r]),
           .sched_bank_cas_fire (sf_cas_fire[r] & (sf_cas_bank[r] == BANKID_W'(b))),
-          .sched_bank_cas_is_wr(sf_cas_is_wr[r]),
           .sched_bank_cas_ap   (sf_cas_ap[r]),
-          .sched_bank_cas_rob_idx ('0),      // bank DFI-execute path unused (packer owns the DFI command)
-          .sched_bank_cas_slot ('0),
-          .sched_bank_cas_col  ('0),
           .sched_bank_pre_fire (sf_pre_fire[r] & (sf_pre_bank[r] == BANKID_W'(b))),
-          // rank-scope enables: fabric owns timing, so permit (bank's own counters unused / trimmed later)
-          .rank_bank_rrd_ok (1'b1), .rank_bank_turn_ok (1'b1), .rank_bank_dfi_gnt (1'b1),
           // cam hints (either direction can keep a bank's page busy)
           .cam_bank_cas_pending  (cm_cas_pending[r][0][b] | cm_cas_pending[r][1][b]),
           .cam_bank_blocked_miss (cm_blocked_miss[r][0][b] | cm_blocked_miss[r][1][b]),
@@ -246,12 +240,9 @@ module rmc_mc_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
           .ref_bank_fire (1'b0), .ref_bank_pending (1'b0),
           // state feedback
           .bank_cam_open_row (bk_open_row[r][b]), .bank_cam_open_row_valid (bk_open_valid[r][b]),
-          .bank_cam_idle (), .bank_cam_can_act (), .bank_cam_can_cas (), .bank_cam_can_pre (),
+          .bank_cam_idle (), .bank_cam_cas_hold (bk_cas_hold[r][b]),
           .bank_cam_maint_pending (bk_maint_pending[r][b]),
-          .bank_sched_pre_want (bk_pre_want[r][b]),
-          // DFI-execute outputs unused (packer drives the DFI command)
-          .bank_dfi_cmd_valid (), .bank_dfi_cmd (), .bank_dfi_row (), .bank_dfi_col (), .bank_dfi_ap (),
-          .bank_dfi_rob_idx (), .bank_dfi_slot (), .bank_skid_empty ()
+          .bank_sched_pre_want (bk_pre_want[r][b])
         );
       end
 
