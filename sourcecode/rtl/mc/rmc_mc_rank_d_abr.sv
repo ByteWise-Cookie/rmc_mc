@@ -93,32 +93,129 @@ module rmc_mc_rank_d_abr import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rm
   function automatic logic [BG_W-1:0]          bg_of(input logic [BANKID_W-1:0] b); bg_of = b[BANKID_W-1 -: BG_W];         endfunction
   function automatic logic [BANK_PER_BG_W-1:0] ba_of(input logic [BANKID_W-1:0] b); ba_of = b[BANK_PER_BG_W-1:0];          endfunction
 
-  // ---- logic (TODO, no bodies yet) ----
-  // gear -> phase budget: G = 1<<csr_gear; phases = G; CAS/ACT cost 2 phases, PRE costs 1; cmd1 only at G>=2.
-  // cas eligibility per rank: cas_valid[r] & (cas_is_wr[r] ? fab_dq_can_wr[r] : fab_dq_can_rd[r]) & ~fab_dq_busy.
-  // primary (cmd0): round-robin across ranks from rr_ptr_q; within a rank priority CAS > ACT > PRE (CAS uses the
-  //   eligibility above). drive dfi_cmd0_* from the winner + its rank; grant that rank+class.
-  // filler (cmd1, G>=2, ~dfi_sched_ca_busy): the best remaining candidate that is legal with cmd0 --
-  //   distinct bank, <=1 CAS total (so if cmd0 is a CAS, cmd1 is ACT/PRE only), fits leftover phases. grant it.
-  // rank-exclusive (solo) candidate -> take the whole bundle, no filler, gate the rank (reserve; no maint cmds yet).
-  // advance rr_ptr_q past the primary rank; latch last_rank_q. pkr_idle = no candidate anywhere.
+  // gear -> bundle phase budget (CAS/ACT cost 2 phases, PRE costs 1; cmd1 only when phases are left)
+  int Gp;
+  always_comb Gp = (32'd1 << csr_gear);          // 1 / 2 / 4
 
-  // STUB outputs (skeleton: no grant, no command issued)
-  assign pkr_sched_cas_grant = '0;
-  assign pkr_sched_act_grant = '0;
-  assign pkr_sched_pre_grant = '0;
-  assign dfi_cmd0_valid = 1'b0; assign dfi_cmd0 = CMD_NOP; assign dfi_cmd0_rank = '0;
-  assign dfi_cmd0_bg = '0; assign dfi_cmd0_ba = '0; assign dfi_cmd0_row = '0; assign dfi_cmd0_col = '0; assign dfi_cmd0_ap = 1'b0;
-  assign dfi_cmd1_valid = 1'b0; assign dfi_cmd1 = CMD_NOP; assign dfi_cmd1_rank = '0;
-  assign dfi_cmd1_bg = '0; assign dfi_cmd1_ba = '0; assign dfi_cmd1_row = '0; assign dfi_cmd1_col = '0; assign dfi_cmd1_ap = 1'b0;
+  // CAS eligibility per rank: candidate valid + its DQ handoff clear (cross-rank tRTRS/turnaround/bus-free)
+  logic [NRK-1:0] cas_elig;
+  always_comb
+    for (int r = 0; r < NRK; r++)
+      cas_elig[r] = cas_valid[r] & (cas_is_wr[r] ? fab_dq_can_wr[r] : fab_dq_can_rd[r]) & ~fab_dq_busy;
+
+  // ---- primary (cmd0) : a CAS always takes slot0 (DQ data path keys off slot0); else ACT, else PRE.
+  //      round-robin across ranks from rr_ptr_q within each class ----
+  logic                cmd0_v, p_is_cas, p_is_act, p_is_pre, p_is_wr;
+  logic [RANK_W-1:0]   p_rank;
+  logic [BANKID_W-1:0] p_bank;
+  int                  cost0, leftover;
+
+  // ---- filler (cmd1) : best remaining ACT/PRE legal with cmd0 (distinct bank, fits leftover phases). A CAS
+  //      is never a filler (<=1 CAS/bundle, and slot0 already took any CAS) ----
+  logic                f_v, f_is_act;
+  logic [RANK_W-1:0]   f_rank;
+  logic [BANKID_W-1:0] f_bank;
+
+  always_comb begin
+    int s;
+    s = 0;
+    cmd0_v = 1'b0; p_is_cas = 1'b0; p_is_act = 1'b0; p_is_pre = 1'b0; p_is_wr = 1'b0;
+    p_rank = '0;   p_bank = '0;     cost0 = 0;
+    f_v = 1'b0;    f_is_act = 1'b0; f_rank = '0; f_bank = '0; leftover = 0;
+
+    // nothing issues while the CA bus is mid-straddle (gear-1 2nd beat occupies it next phase)
+    if (!dfi_sched_ca_busy) begin
+      // primary: CAS (slot0) first
+      for (int i = 0; i < NRK; i++) begin
+        s = rr_ptr_q + i; if (s >= NRK) s -= NRK;
+        if (cas_elig[s] && !cmd0_v) begin
+          cmd0_v = 1'b1; p_is_cas = 1'b1; p_rank = RANK_W'(s); p_bank = cas_bank[s]; p_is_wr = cas_is_wr[s]; cost0 = 2;
+        end
+      end
+      // else ACT
+      if (!cmd0_v)
+        for (int i = 0; i < NRK; i++) begin
+          s = rr_ptr_q + i; if (s >= NRK) s -= NRK;
+          if (act_valid[s] && !cmd0_v) begin
+            cmd0_v = 1'b1; p_is_act = 1'b1; p_rank = RANK_W'(s); p_bank = act_bank[s]; cost0 = 2;
+          end
+        end
+      // else PRE
+      if (!cmd0_v)
+        for (int i = 0; i < NRK; i++) begin
+          s = rr_ptr_q + i; if (s >= NRK) s -= NRK;
+          if (pre_valid[s] && !cmd0_v) begin
+            cmd0_v = 1'b1; p_is_pre = 1'b1; p_rank = RANK_W'(s); p_bank = pre_bank[s]; cost0 = 1;
+          end
+        end
+
+      // filler: leftover phases after the primary (clamped at gear 1 where the primary straddles)
+      leftover = (cmd0_v && (Gp > cost0)) ? (Gp - cost0) : 0;
+      // ACT filler (cost 2), then PRE filler (cost 1); distinct bank when on the primary's rank
+      for (int i = 0; i < NRK; i++) begin
+        s = rr_ptr_q + i; if (s >= NRK) s -= NRK;
+        if (!f_v && act_valid[s] && (2 <= leftover)
+            && !((RANK_W'(s) == p_rank) && (act_bank[s] == p_bank)))
+          begin f_v = 1'b1; f_is_act = 1'b1; f_rank = RANK_W'(s); f_bank = act_bank[s]; end
+      end
+      if (!f_v)
+        for (int i = 0; i < NRK; i++) begin
+          s = rr_ptr_q + i; if (s >= NRK) s -= NRK;
+          if (!f_v && pre_valid[s] && (1 <= leftover)
+              && !((RANK_W'(s) == p_rank) && (pre_bank[s] == p_bank)))
+            begin f_v = 1'b1; f_is_act = 1'b0; f_rank = RANK_W'(s); f_bank = pre_bank[s]; end
+        end
+    end
+  end
+
+  // ---- grants back to each rank's sched (per class) ----
+  always_comb begin
+    pkr_sched_cas_grant = '0;
+    pkr_sched_act_grant = '0;
+    pkr_sched_pre_grant = '0;
+    if (cmd0_v) begin
+      if      (p_is_cas) pkr_sched_cas_grant[p_rank] = 1'b1;
+      else if (p_is_act) pkr_sched_act_grant[p_rank] = 1'b1;
+      else               pkr_sched_pre_grant[p_rank] = 1'b1;
+    end
+    if (f_v) begin
+      if (f_is_act) pkr_sched_act_grant[f_rank] = 1'b1;
+      else          pkr_sched_pre_grant[f_rank] = 1'b1;
+    end
+  end
+
+  // ---- DFI command slots ----
+  assign dfi_cmd0_valid = cmd0_v;
+  assign dfi_cmd0       = p_is_cas ? (p_is_wr ? CMD_WR : CMD_RD) : p_is_act ? CMD_ACT : CMD_PRE;
+  assign dfi_cmd0_rank  = p_rank;
+  assign dfi_cmd0_bg    = bg_of(p_bank);
+  assign dfi_cmd0_ba    = ba_of(p_bank);
+  assign dfi_cmd0_row   = p_is_act ? act_row[p_rank] : '0;
+  assign dfi_cmd0_col   = p_is_cas ? cas_col[p_rank] : '0;
+  assign dfi_cmd0_ap    = p_is_cas ? cas_ap[p_rank]  : 1'b0;
+
+  assign dfi_cmd1_valid = f_v;
+  assign dfi_cmd1       = f_is_act ? CMD_ACT : CMD_PRE;
+  assign dfi_cmd1_rank  = f_rank;
+  assign dfi_cmd1_bg    = bg_of(f_bank);
+  assign dfi_cmd1_ba    = ba_of(f_bank);
+  assign dfi_cmd1_row   = f_is_act ? act_row[f_rank] : '0;
+  assign dfi_cmd1_col   = '0;
+  assign dfi_cmd1_ap    = 1'b0;
+
   assign pkr_last_rank  = last_rank_q;
   assign pkr_idle       = ~|(cas_valid | act_valid | pre_valid);
 
-  // keep state regs defined (reset only; updated by the TODO logic)
+  // advance the round-robin pointer past the primary rank; latch it for tRTRS/fairness
   always_ff @(posedge mclk or negedge mrstn) begin
     if (!mrstn) begin
       rr_ptr_q    <= '0;
       last_rank_q <= '0;
+    end else if (cmd0_v) begin
+      int nxt;
+      nxt = int'(p_rank) + 1; if (nxt >= NRK) nxt -= NRK;
+      rr_ptr_q    <= RANK_W'(nxt);
+      last_rank_q <= p_rank;
     end
   end
 
