@@ -89,33 +89,33 @@ module rmc_mc_timing_fab import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rm
   logic [RANK_W-1:0]  last_dq_rank;
   logic               tccd_s_met, trtrs_met;
 
-  // ---- logic (TODO, no bodies yet) ----
-  // GC: gc_q <= gc_q + (GC_W'(1) << csr_gear) each mclk.
-  // stamping (iss_valid): decode iss_cmd -> stamp the matching ts(es) = gc_q and clear their met(s):
-  //   CMD_ACT  -> act_ts[r][b], bg_act_ts[r][g], rk_act_ts[r], push faw_ring[r]; clear trcd/tras/trc/trrd_l/
-  //              trrd_s/faw met.
-  //   CMD_RD/WR-> cas_ts[r][b], bg_cas_ts[r][g], ch_cas_ts; if rank-switch rtrs_ts + last_dq_rank; dir flip
-  //              -> wr_cas_ts/rd_cas_ts; clear tc2p/tccd_l/tccd_s/trtrs/twtr|trtw met.
-  //   CMD_PRE  -> pre_ts[r][b]; clear trp met.   CMD_REFSB -> rfc_ts[r][b]; clear trfcsb met.
-  // met-latch (each cell, each mclk while ~met): met <= ($signed(gc_q - ts) >= $signed({1'b0,t_const})).
-  //   tFAW uses faw_ring[faw_wptr] (oldest of 4). tCCD_L / tc2p t_const is direction-dependent.
-  // compose:
-  //   can_cas_rd[r][b] = tccd_s_met & tccd_l_met[r][g] & trcd_met[r][b] & (last_dq_rank==r|trtrs_met) & twtr_met[r]
-  //   can_cas_wr[r][b] = ...(trtw_met[r] instead of twtr_met[r])
-  //   can_act[r][b]    = trp_met[r][b] & trc_met[r][b] & trrd_l_met[r][g] & trrd_s_met[r] & faw_met[r] & trfcsb_met[r][b]
-  //   can_pre[r][b]    = tras_met[r][b] & tc2p_met[r][b]
-  //   dq_busy = ~tccd_s_met ; dq_can_rd[r] = tccd_s_met & (last_dq_rank==r|trtrs_met) & twtr_met[r] ; dq_can_wr[r] w/ trtw.
+  // direction of the last CAS (picks the direction-dependent t_const for tc2p / tCCD_L)
+  logic [NRK-1:0][NBANK-1:0] cas_wr;      // per-bank: last CAS was a write (tRTP vs tWR_eff)
+  logic [NRK-1:0][NBG-1:0]   bg_cas_wr;   // per-BG:   last CAS was a write (tCCD_L vs tCCD_L_wr)
 
-  // STUB outputs (skeleton: PERMISSIVE so the channel elaborates; filled logic lowers these as windows arm)
-  assign can_cas_rd = '1;
-  assign can_cas_wr = '1;
-  assign can_act    = '1;
-  assign can_pre    = '1;
-  assign dq_can_rd  = '1;
-  assign dq_can_wr  = '1;
-  assign dq_busy    = 1'b0;
+  // ---- readiness composition (combinational AND of the relevant met latches) ----
+  int unsigned cr, cb, cg;
+  always_comb begin
+    for (cr = 0; cr < NRK; cr++) begin
+      for (cb = 0; cb < NBANK; cb++) begin
+        cg = cb >> BANK_PER_BG_W;                                  // bank -> bank-group
+        can_cas_rd[cr][cb] = tccd_s_met & tccd_l_met[cr][cg] & trcd_met[cr][cb]
+                           & (last_dq_rank == RANK_W'(cr) | trtrs_met) & twtr_met[cr];
+        can_cas_wr[cr][cb] = tccd_s_met & tccd_l_met[cr][cg] & trcd_met[cr][cb]
+                           & (last_dq_rank == RANK_W'(cr) | trtrs_met) & trtw_met[cr];
+        can_act[cr][cb]    = trp_met[cr][cb] & trc_met[cr][cb] & trrd_l_met[cr][cg]
+                           & trrd_s_met[cr] & faw_met[cr] & trfcsb_met[cr][cb];
+        can_pre[cr][cb]    = tras_met[cr][cb] & tc2p_met[cr][cb];
+      end
+      dq_can_rd[cr] = tccd_s_met & (last_dq_rank == RANK_W'(cr) | trtrs_met) & twtr_met[cr];
+      dq_can_wr[cr] = tccd_s_met & (last_dq_rank == RANK_W'(cr) | trtrs_met) & trtw_met[cr];
+    end
+    dq_busy = ~tccd_s_met;
+  end
 
-  // keep state regs defined (reset: met = 1 = ready, timestamps/GC = 0)
+  // ---- GC + event stamping + met latches ----
+  logic [BG_W-1:0] eg;                                             // event bank-group
+  int r, b, g;
   always_ff @(posedge mclk or negedge mrstn) begin
     if (!mrstn) begin
       gc_q         <= '0;
@@ -127,6 +127,87 @@ module rmc_mc_timing_fab import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rm
       trrd_s_met   <= '1;  faw_met    <= '1;  twtr_met <= '1;  trtw_met  <= '1;
       ch_cas_ts    <= '0;  rtrs_ts    <= '0;  last_dq_rank <= '0;
       tccd_s_met   <= 1'b1; trtrs_met <= 1'b1;
+      cas_wr       <= '0;  bg_cas_wr  <= '0;
+    end else begin
+      // global cycle counter advances by the gear ratio each mclk (CK resolution)
+      gc_q <= gc_q + (GC_W'(1) << csr_gear);
+
+      // met latch: once the age since the event reaches t_const, latch ready (stays set until re-armed).
+      // unsigned (gc_q - ts) wraps to the true age; the latch stops the compare long before GC laps.
+      for (r = 0; r < NRK; r++) begin
+        for (b = 0; b < NBANK; b++) begin
+          g = b >> BANK_PER_BG_W;
+          if (!trcd_met[r][b]   && ((gc_q - act_ts[r][b]) >= GC_W'(timing.t_rcd)))    trcd_met[r][b]   <= 1'b1;
+          if (!tras_met[r][b]   && ((gc_q - act_ts[r][b]) >= GC_W'(timing.t_ras)))    tras_met[r][b]   <= 1'b1;
+          if (!trc_met[r][b]    && ((gc_q - act_ts[r][b]) >= GC_W'(timing.t_rc)))     trc_met[r][b]    <= 1'b1;
+          if (!trp_met[r][b]    && ((gc_q - pre_ts[r][b]) >= GC_W'(timing.t_rp)))     trp_met[r][b]    <= 1'b1;
+          if (!tc2p_met[r][b]   && ((gc_q - cas_ts[r][b]) >= GC_W'(cas_wr[r][b] ? timing.t_wr_eff : timing.t_rtp)))
+                                                                                       tc2p_met[r][b]   <= 1'b1;
+          if (!trfcsb_met[r][b] && ((gc_q - rfc_ts[r][b]) >= GC_W'(timing.t_rfcsb)))  trfcsb_met[r][b] <= 1'b1;
+        end
+        for (g = 0; g < NBG; g++) begin
+          if (!tccd_l_met[r][g] && ((gc_q - bg_cas_ts[r][g]) >= GC_W'(bg_cas_wr[r][g] ? timing.t_ccd_l_wr : timing.t_ccd_l)))
+                                                                                       tccd_l_met[r][g] <= 1'b1;
+          if (!trrd_l_met[r][g] && ((gc_q - bg_act_ts[r][g]) >= GC_W'(timing.t_rrd_l))) trrd_l_met[r][g] <= 1'b1;
+        end
+        if (!trrd_s_met[r] && ((gc_q - rk_act_ts[r])            >= GC_W'(timing.t_rrd_s))) trrd_s_met[r] <= 1'b1;
+        if (!faw_met[r]    && ((gc_q - faw_ring[r][faw_wptr[r]]) >= GC_W'(timing.t_faw)))   faw_met[r]    <= 1'b1;
+        if (!twtr_met[r]   && ((gc_q - wr_cas_ts[r])            >= GC_W'(timing.t_wtr_l)))  twtr_met[r]   <= 1'b1;
+        if (!trtw_met[r]   && ((gc_q - rd_cas_ts[r])            >= GC_W'(timing.t_rtw)))    trtw_met[r]   <= 1'b1;
+      end
+      if (!tccd_s_met && ((gc_q - ch_cas_ts) >= GC_W'(timing.t_ccd_s))) tccd_s_met <= 1'b1;
+      if (!trtrs_met  && ((gc_q - rtrs_ts)   >= GC_W'(timing.t_rtrs)))  trtrs_met  <= 1'b1;
+
+      // event stamping (re-arm: stamp ts = gc_q, clear the affected met latches). Overrides the latch above.
+      if (iss_valid) begin
+        eg = bg_of(iss_bank);
+        unique case (iss_cmd)
+          CMD_ACT: begin
+            act_ts   [iss_rank][iss_bank] <= gc_q;
+            bg_act_ts[iss_rank][eg]       <= gc_q;
+            rk_act_ts[iss_rank]           <= gc_q;
+            faw_ring [iss_rank][faw_wptr[iss_rank]] <= gc_q;
+            faw_wptr [iss_rank]           <= faw_wptr[iss_rank] + 2'd1;
+            trcd_met  [iss_rank][iss_bank] <= 1'b0;
+            tras_met  [iss_rank][iss_bank] <= 1'b0;
+            trc_met   [iss_rank][iss_bank] <= 1'b0;
+            trrd_l_met[iss_rank][eg]       <= 1'b0;
+            trrd_s_met[iss_rank]           <= 1'b0;
+            faw_met   [iss_rank]           <= 1'b0;
+          end
+          CMD_RD, CMD_WR: begin
+            cas_ts   [iss_rank][iss_bank] <= gc_q;
+            cas_wr   [iss_rank][iss_bank] <= (iss_cmd == CMD_WR);
+            bg_cas_ts[iss_rank][eg]       <= gc_q;
+            bg_cas_wr[iss_rank][eg]       <= (iss_cmd == CMD_WR);
+            ch_cas_ts                     <= gc_q;
+            tc2p_met  [iss_rank][iss_bank] <= 1'b0;
+            tccd_l_met[iss_rank][eg]       <= 1'b0;
+            tccd_s_met                     <= 1'b0;
+            if (iss_rank != last_dq_rank) begin
+              rtrs_ts      <= gc_q;
+              trtrs_met    <= 1'b0;
+              last_dq_rank <= iss_rank;
+            end
+            if (iss_cmd == CMD_WR) begin
+              wr_cas_ts[iss_rank] <= gc_q;   // arm tWTR (blocks a following read)
+              twtr_met [iss_rank] <= 1'b0;
+            end else begin
+              rd_cas_ts[iss_rank] <= gc_q;   // arm tRTW (blocks a following write)
+              trtw_met [iss_rank] <= 1'b0;
+            end
+          end
+          CMD_PRE: begin
+            pre_ts [iss_rank][iss_bank] <= gc_q;
+            trp_met[iss_rank][iss_bank] <= 1'b0;
+          end
+          CMD_REFSB: begin
+            rfc_ts    [iss_rank][iss_bank] <= gc_q;
+            trfcsb_met[iss_rank][iss_bank] <= 1'b0;
+          end
+          default: ;
+        endcase
+      end
     end
   end
 
