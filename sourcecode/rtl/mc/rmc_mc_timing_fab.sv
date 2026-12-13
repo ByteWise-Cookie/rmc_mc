@@ -1,121 +1,132 @@
 // rmc_mc_timing_fab.sv
-// Unified per-CHANNEL timing fabric — the single authority for EVERY DRAM timing constraint on this
-// channel. Both ranks + the shared CA/DQ bus. The bank cell keeps only STATE (open-row latch, CAS skid,
-// FSM); all timing windows live here and are advertised back as the can_act/can_cas/can_pre readiness
-// the cams gate their picks with, plus the DQ-bus turnaround/cadence the rank_d_abr grants with.
+// Unified per-CHANNEL timing fabric — single timing authority (both ranks + shared CA/DQ). Timestamp model:
+// one global cycle counter (GC, CK resolution) + per-resource EVENT timestamps + a signed-difference compare
+// + a per-constraint MET latch. Replaces the old per-resource down-counter bank (one incrementer instead of
+// ~200 decrementers; timestamps are written only on an event so they sit static = low switching).
 //
-// Scopes it owns (all of them):
-//   - per-bank  (same bank): tRCD, tRP, tRAS, tRC, tRTP|tWR (CAS->PRE), tCCD same-bank, tRFCsb
-//   - diff-bank same-BG:     tRRD_L (ACT->ACT), tCCD_L (CAS->CAS)
-//   - diff-bank diff-BG:     tRRD_S (ACT->ACT), tCCD_S (CAS->CAS = the bus burst cadence)
-//   - rank-wide:             tFAW (<=4 ACTs in a rolling window)
-//   - diff-rank / DQ bus:    tRTRS (rank-to-rank DQ handoff), tWTR / tRTW (write<->read turnaround),
-//                            DQ occupancy (one burst at a time on the shared data bus)
+// Per constraint cell:
+//   reset           : met = 1 (nothing pending = ready), ts = 0
+//   on its event    : ts <= GC, met <= 0  (re-arm)
+//   each mclk ~met  : if $signed(GC - ts) >= t_const  -> met <= 1
+//   output          : met  (LATCHED — so a GC wrap that laps a stale ts can't un-ready it; the live compare
+//                            only runs during the short <t_const window after an event, never across a wrap)
+// Multiple constraints off one event share ONE ts (ACT -> tRCD/tRAS/tRC ; CAS -> tc2p ; PRE -> tRP ; ...).
 //
-// It watches every command granted on this channel's bus (both ranks) and recomputes readiness each
-// mclk. Readiness is split by what it depends on: a bank's TIMING readiness is here; its STATE (row open,
-// page-hit, closed) stays in the bank/cam and is ANDed there.
+// Phase: GC counts in CK and steps +G each mclk (G = 1<<csr_gear), so an event's ts = GC carries the CK it
+// landed on (phase included) -> age is CK-accurate even if a command ever lands off-phase. Readiness is
+// sampled at mclk (phase 0); with single-issue slot0 events are phase-0 anyway, so it's exact. GC width 24b
+// -> wrap ~16M CK, far beyond the longest window (tREFI ~12480), so the met latch makes wrap a non-issue.
 //
-// SKELETON: ports grouped by connected block + the full window-counter state (per-bank x2 ranks, per-BG,
-// per-rank, cross-rank/DQ); the load/decrement + gate derivation are TODO. Outputs tied PERMISSIVE (no
-// window armed = no stall) so the channel elaborates/sims before fill; the filled block lowers them.
+// tFAW: per-rank 4-deep ring of ACT timestamps; faw_met = (GC - ring[oldest]) >= t_faw (the 4th-back ACT is
+// tFAW old). On an ACT: push GC, re-arm.
 //
-// NOTE: this supersedes the per-bank timing counters currently inside rmc_mc_bank — at fill time those
-// move here and the bank thins to state-only. Both exist until the rank top is wired; this block is the
-// authority.
+// SKELETON: ports + GC + the timestamp/met state; GC step, event stamping, signed-diff met-latch, faw ring
+// and the can_* composition are TODO. Outputs tied PERMISSIVE so the channel elaborates before fill.
 
 module rmc_mc_timing_fab import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timing_pkg::*; #(
   // derived
-  localparam int NRK   = N_RANKS,                           // 2 ranks on this channel (share CA/DQ)
-  localparam int NBG   = N_BG,                              // 8 bank-groups/rank
-  localparam int NBANK = N_BANK                             // 32 banks/rank
+  localparam int NRK   = N_RANKS,
+  localparam int NBG   = N_BG,
+  localparam int NBANK = N_BANK,
+  localparam int GC_W  = 24                           // global counter width (CK), wrap >> max t_const
 )(
   // clock / reset (single core clock, mclk)
-  input  logic                         mclk,
-  input  logic                         mrstn,
+  input  logic                          mclk,
+  input  logic                          mrstn,
 
-  // timing config (static)
-  input  rmc_timing_t                  timing,
+  // config: static timing + runtime gear (GC step = 1<<csr_gear CK/mclk)
+  input  rmc_timing_t                   timing,
+  input  logic [1:0]                    csr_gear,       // 00=1:1, 01=1:2, 10=1:4
 
-  // ---- issue monitor <- every command granted on this channel's bus (both ranks, shared CA/DQ) ----
-  input  logic                         iss_valid,
-  input  cmd_e                         iss_cmd,             // ACT / RD / WR / PRE / REFsb
-  input  logic [RANK_W-1:0]            iss_rank,
-  input  logic [BG_W-1:0]              iss_bg,
-  input  logic [BANK_PER_BG_W-1:0]     iss_ba,
+  // ---- issue monitor <- every command granted on this channel's bus (both ranks) ----
+  input  logic                          iss_valid,
+  input  cmd_e                          iss_cmd,        // CMD_ACT / CMD_RD / CMD_WR / CMD_PRE / CMD_REFSB ...
+  input  logic [RANK_W-1:0]             iss_rank,
+  input  logic [BANKID_W-1:0]           iss_bank,       // {bg, ba}; bg derived for per-BG cells
 
-  // ---- readiness out -> the channel's 4 cams (per rank, per bank). cam ANDs with its own state. ----
-  output logic [NRK-1:0][NBANK-1:0]    fab_can_act,         // tRP+tRC+tRRD+tFAW met (ACT timing)
-  output logic [NRK-1:0][NBANK-1:0]    fab_can_cas,         // tRCD+tCCD(self/L/S)+turnaround met (CAS timing)
-  output logic [NRK-1:0][NBANK-1:0]    fab_can_pre,         // tRAS+tRTP|tWR met (PRE timing)
+  // ---- readiness out -> the cams (per rank, per bank, per direction) ----
+  output logic [NRK-1:0][NBANK-1:0]     can_cas_rd,
+  output logic [NRK-1:0][NBANK-1:0]     can_cas_wr,
+  output logic [NRK-1:0][NBANK-1:0]     can_act,
+  output logic [NRK-1:0][NBANK-1:0]     can_pre,
 
-  // ---- DQ / bus out -> rank_d_abr (grant) + cams (shared data-bus state) ----
-  output logic [NRK-1:0]               fab_dq_can_rd,       // this rank may drive a READ now (tRTRS/tWTR/cadence)
-  output logic [NRK-1:0]               fab_dq_can_wr,       // this rank may drive a WRITE now (tRTRS/tRTW/cadence)
-  output logic                         fab_dq_busy          // DQ occupied by a burst this cycle
+  // ---- DQ state out -> rank_d_abr (cross-rank bus grant) ----
+  output logic [NRK-1:0]                dq_can_rd,
+  output logic [NRK-1:0]                dq_can_wr,
+  output logic                          dq_busy
 );
 
-  // ---- window state (down-counters: 0 = window clear) ----
-  // per-bank, both ranks (same-bank scopes)
-  logic [NRK-1:0][NBANK-1:0][7:0]  trcd_cnt;    // ACT -> CAS
-  logic [NRK-1:0][NBANK-1:0][7:0]  trp_cnt;     // PRE -> ACT
-  logic [NRK-1:0][NBANK-1:0][7:0]  tras_cnt;    // ACT -> PRE (min open)
-  logic [NRK-1:0][NBANK-1:0][7:0]  trc_cnt;     // ACT -> ACT same bank
-  logic [NRK-1:0][NBANK-1:0][7:0]  tc2p_cnt;    // CAS -> PRE (tRTP rd / tWR wr)
-  logic [NRK-1:0][NBANK-1:0][7:0]  tccd_cnt;    // CAS -> CAS same bank
-  logic [NRK-1:0][NBANK-1:0][9:0]  trfc_cnt;    // REFsb duration
+  // bank-id -> bank-group
+  function automatic logic [BG_W-1:0] bg_of(input logic [BANKID_W-1:0] bank);
+    bg_of = bank[BANKID_W-1 -: BG_W];
+  endfunction
 
-  // per-BG, both ranks (diff-bank same-BG scopes)
-  logic [NRK-1:0][NBG-1:0][7:0]    trrd_l_cnt;  // ACT -> ACT same BG
-  logic [NRK-1:0][NBG-1:0][7:0]    tccd_l_cnt;  // CAS -> CAS same BG
+  // ---- global cycle counter (CK resolution) ----
+  logic [GC_W-1:0] gc_q;                                // += (1<<csr_gear) each mclk
 
-  // per-rank (rank-wide scopes)
-  logic [NRK-1:0][7:0]             trrd_s_cnt;  // ACT -> ACT cross BG
-  logic [NRK-1:0][7:0]             twtr_cnt;    // write -> read turnaround
-  logic [NRK-1:0][7:0]             trtw_cnt;    // read  -> write turnaround
-  logic [NRK-1:0][3:0][7:0]        faw_age;     // tFAW: ages of up to 4 in-window ACTs
-  logic [NRK-1:0][2:0]             faw_cnt;     // ACTs still inside the tFAW window (0..4)
+  // ---- per-bank event timestamps (shared per event) + met latches ----
+  logic [NRK-1:0][NBANK-1:0][GC_W-1:0] act_ts;         // ACT  -> tRCD / tRAS / tRC
+  logic [NRK-1:0][NBANK-1:0][GC_W-1:0] pre_ts;         // PRE  -> tRP
+  logic [NRK-1:0][NBANK-1:0][GC_W-1:0] cas_ts;         // CAS  -> tc2p (tRTP rd / tWR wr)
+  logic [NRK-1:0][NBANK-1:0][GC_W-1:0] rfc_ts;         // REFsb-> tRFCsb
+  logic [NRK-1:0][NBANK-1:0] trcd_met, tras_met, trc_met, trp_met, tc2p_met, trfcsb_met;
 
-  // cross-rank / DQ bus (channel-wide)
-  logic [7:0]                      trtrs_cnt;   // rank-to-rank DQ handoff
-  logic [7:0]                      dq_busy_cnt; // burst occupancy (tCCD_S = BL/2) on the shared DQ
-  logic [RANK_W-1:0]               last_dq_rank;// rank that last drove the DQ
-  logic                            last_dq_wr;  // direction of the last DQ burst (turnaround base)
+  // ---- per-BG ----
+  logic [NRK-1:0][NBG-1:0][GC_W-1:0] bg_cas_ts;        // -> tCCD_L (dir-dep value)
+  logic [NRK-1:0][NBG-1:0][GC_W-1:0] bg_act_ts;        // -> tRRD_L
+  logic [NRK-1:0][NBG-1:0] tccd_l_met, trrd_l_met;
+
+  // ---- per-rank ----
+  logic [NRK-1:0][GC_W-1:0]      rk_act_ts;            // -> tRRD_S
+  logic [NRK-1:0][3:0][GC_W-1:0] faw_ring;             // last-4 ACT timestamps -> tFAW
+  logic [NRK-1:0][1:0]           faw_wptr;             // ring write pointer
+  logic [NRK-1:0][GC_W-1:0]      wr_cas_ts, rd_cas_ts; // -> tWTR / tRTW
+  logic [NRK-1:0] trrd_s_met, faw_met, twtr_met, trtw_met;
+
+  // ---- channel (shared DQ) ----
+  logic [GC_W-1:0]    ch_cas_ts;                        // -> tCCD_S (DQ busy)
+  logic [GC_W-1:0]    rtrs_ts;                          // -> tRTRS
+  logic [RANK_W-1:0]  last_dq_rank;
+  logic               tccd_s_met, trtrs_met;
 
   // ---- logic (TODO, no bodies yet) ----
+  // GC: gc_q <= gc_q + (GC_W'(1) << csr_gear) each mclk.
+  // stamping (iss_valid): decode iss_cmd -> stamp the matching ts(es) = gc_q and clear their met(s):
+  //   CMD_ACT  -> act_ts[r][b], bg_act_ts[r][g], rk_act_ts[r], push faw_ring[r]; clear trcd/tras/trc/trrd_l/
+  //              trrd_s/faw met.
+  //   CMD_RD/WR-> cas_ts[r][b], bg_cas_ts[r][g], ch_cas_ts; if rank-switch rtrs_ts + last_dq_rank; dir flip
+  //              -> wr_cas_ts/rd_cas_ts; clear tc2p/tccd_l/tccd_s/trtrs/twtr|trtw met.
+  //   CMD_PRE  -> pre_ts[r][b]; clear trp met.   CMD_REFSB -> rfc_ts[r][b]; clear trfcsb met.
+  // met-latch (each cell, each mclk while ~met): met <= ($signed(gc_q - ts) >= $signed({1'b0,t_const})).
+  //   tFAW uses faw_ring[faw_wptr] (oldest of 4). tCCD_L / tc2p t_const is direction-dependent.
+  // compose:
+  //   can_cas_rd[r][b] = tccd_s_met & tccd_l_met[r][g] & trcd_met[r][b] & (last_dq_rank==r|trtrs_met) & twtr_met[r]
+  //   can_cas_wr[r][b] = ...(trtw_met[r] instead of twtr_met[r])
+  //   can_act[r][b]    = trp_met[r][b] & trc_met[r][b] & trrd_l_met[r][g] & trrd_s_met[r] & faw_met[r] & trfcsb_met[r][b]
+  //   can_pre[r][b]    = tras_met[r][b] & tc2p_met[r][b]
+  //   dq_busy = ~tccd_s_met ; dq_can_rd[r] = tccd_s_met & (last_dq_rank==r|trtrs_met) & twtr_met[r] ; dq_can_wr[r] w/ trtw.
 
-  // issue monitor: decode iss_cmd/rank/bg/ba and load the matching windows —
-  //   ACT -> trcd/tras/trc[rank][bank], trrd_l[rank][bg], trrd_s[rank], push tFAW ring
-  //   RD/WR -> tccd(self)[rank][bank], tccd_l[rank][bg], tc2p[rank][bank] (tRTP|tWR), dq_busy (tCCD_S),
-  //            trtrs if iss_rank != last_dq_rank, twtr/trtw if dir flips vs last_dq_wr; latch last_dq_*
-  //   PRE -> trp[rank][bank] ;  REFsb -> trfc[rank][bank]
-  // free-run: every counter decrements to 0; faw_cnt drops as the oldest in-window ACT passes t_faw. TODO.
+  // STUB outputs (skeleton: PERMISSIVE so the channel elaborates; filled logic lowers these as windows arm)
+  assign can_cas_rd = '1;
+  assign can_cas_wr = '1;
+  assign can_act    = '1;
+  assign can_pre    = '1;
+  assign dq_can_rd  = '1;
+  assign dq_can_wr  = '1;
+  assign dq_busy    = 1'b0;
 
-  // gate derivation (per rank r, bank b in bg g):
-  //   fab_can_act[r][b] = (trp[r][b]==0) & (trc[r][b]==0) & (trrd_l[r][g]==0) & (trrd_s[r]==0) & (faw_cnt[r]<4) & (trfc[r][b]==0)
-  //   fab_can_cas[r][b] = (trcd[r][b]==0) & (tccd[r][b]==0) & (tccd_l[r][g]==0) & (trtrs ok) & (turnaround ok) & (tras... n/a)
-  //   fab_can_pre[r][b] = (tras[r][b]==0) & (tc2p[r][b]==0)
-  //   fab_dq_can_rd[r]  = (trtrs_cnt==0 | last_dq_rank==r) & (twtr for r==0) & ~dq_busy ... ; fab_dq_can_wr[r] likewise
-  //   fab_dq_busy       = (dq_busy_cnt != 0)
-  // TODO: drive from the counters above.
-
-  // STUB outputs (skeleton: PERMISSIVE so the channel elaborates/runs; filled logic lowers these as windows arm)
-  assign fab_can_act   = '1;
-  assign fab_can_cas   = '1;
-  assign fab_can_pre   = '1;
-  assign fab_dq_can_rd = '1;
-  assign fab_dq_can_wr = '1;
-  assign fab_dq_busy   = 1'b0;
-
-  // keep state regs defined (reset only; updated by the TODO logic)
+  // keep state regs defined (reset: met = 1 = ready, timestamps/GC = 0)
   always_ff @(posedge mclk or negedge mrstn) begin
     if (!mrstn) begin
-      trcd_cnt <= '0; trp_cnt <= '0; tras_cnt <= '0; trc_cnt <= '0;
-      tc2p_cnt <= '0; tccd_cnt <= '0; trfc_cnt <= '0;
-      trrd_l_cnt <= '0; tccd_l_cnt <= '0;
-      trrd_s_cnt <= '0; twtr_cnt <= '0; trtw_cnt <= '0;
-      faw_age <= '0; faw_cnt <= '0;
-      trtrs_cnt <= '0; dq_busy_cnt <= '0; last_dq_rank <= '0; last_dq_wr <= 1'b0;
+      gc_q         <= '0;
+      act_ts       <= '0;  pre_ts     <= '0;  cas_ts   <= '0;  rfc_ts  <= '0;
+      trcd_met     <= '1;  tras_met   <= '1;  trc_met  <= '1;  trp_met <= '1; tc2p_met <= '1; trfcsb_met <= '1;
+      bg_cas_ts    <= '0;  bg_act_ts  <= '0;
+      tccd_l_met   <= '1;  trrd_l_met <= '1;
+      rk_act_ts    <= '0;  faw_ring   <= '0;  faw_wptr <= '0;  wr_cas_ts <= '0; rd_cas_ts <= '0;
+      trrd_s_met   <= '1;  faw_met    <= '1;  twtr_met <= '1;  trtw_met  <= '1;
+      ch_cas_ts    <= '0;  rtrs_ts    <= '0;  last_dq_rank <= '0;
+      tccd_s_met   <= 1'b1; trtrs_met <= 1'b1;
     end
   end
 
