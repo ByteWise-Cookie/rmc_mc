@@ -21,6 +21,7 @@ module rmc_mc_rank_d_abr_fv import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; #(
   input logic [NRK-1:0]              cas_is_wr,
   input logic [NRK-1:0]              cas_ap,
   input logic [NRK-1:0][COL_W-1:0]   cas_col,
+  input logic [NRK-1:0][SLOT_W-1:0]  cas_slot,
   input logic [NRK-1:0]              act_valid,
   input logic [NRK-1:0][BANKID_W-1:0] act_bank,
   input logic [NRK-1:0][ROW_W-1:0]   act_row,
@@ -44,6 +45,7 @@ module rmc_mc_rank_d_abr_fv import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; #(
   input logic [ROW_W-1:0]    dfi_cmd0_row,
   input logic [COL_W-1:0]    dfi_cmd0_col,
   input logic                dfi_cmd0_ap,
+  input logic [SLOT_W-1:0]   dfi_cmd0_slot,
   input logic                dfi_cmd1_valid,
   input cmd_e                dfi_cmd1,
   input logic [RANK_W-1:0]   dfi_cmd1_rank,
@@ -117,6 +119,7 @@ module rmc_mc_rank_d_abr_fv import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; #(
   // ---- payload routing (per class, from the granted candidate) ----
   `ASSERT(a_c0_cas_pl, !c0_cas || ((dfi_cmd0_col == cas_col[dfi_cmd0_rank])
                                    && (dfi_cmd0_ap == cas_ap[dfi_cmd0_rank])
+                                   && (dfi_cmd0_slot == cas_slot[dfi_cmd0_rank])
                                    && ({dfi_cmd0_bg, dfi_cmd0_ba} == cas_bank[dfi_cmd0_rank])));
   `ASSERT(a_c0_act_pl, !c0_act || ((dfi_cmd0_row == act_row[dfi_cmd0_rank])
                                    && ({dfi_cmd0_bg, dfi_cmd0_ba} == act_bank[dfi_cmd0_rank])));

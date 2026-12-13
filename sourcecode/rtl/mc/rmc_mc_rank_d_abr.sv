@@ -71,6 +71,7 @@ module rmc_mc_rank_d_abr import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rm
   output logic [ROW_W-1:0]       dfi_cmd0_row,
   output logic [COL_W-1:0]       dfi_cmd0_col,
   output logic                   dfi_cmd0_ap,
+  output logic [SLOT_W-1:0]      dfi_cmd0_slot,       // data-SRAM slot of a slot0 CAS (-> dfi_top wr/rd ptr)
   output logic                   dfi_cmd1_valid,
   output cmd_e                   dfi_cmd1,
   output logic [RANK_W-1:0]      dfi_cmd1_rank,
@@ -193,6 +194,7 @@ module rmc_mc_rank_d_abr import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rm
   assign dfi_cmd0_row   = p_is_act ? act_row[p_rank] : '0;
   assign dfi_cmd0_col   = p_is_cas ? cas_col[p_rank] : '0;
   assign dfi_cmd0_ap    = p_is_cas ? cas_ap[p_rank]  : 1'b0;
+  assign dfi_cmd0_slot  = p_is_cas ? cas_slot[p_rank] : '0;
 
   assign dfi_cmd1_valid = f_v;
   assign dfi_cmd1       = f_is_act ? CMD_ACT : CMD_PRE;
