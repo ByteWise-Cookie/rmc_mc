@@ -198,8 +198,9 @@ module rmc_top import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timin
       assign wd_sram_rdata[c] = wdb_dout[SRAM_W-1:0];
       assign wd_sram_rmask[c] = wdb_dout[SRAM_W +: STRB_W];
 
-      // RD buffer: MC writes returned read data, CIF reads it out.
-      rmc_sram #(.WIDTH (SRAM_W), .DEPTH (N_RDB)) u_rdb (
+      // RD buffer: MC writes returned read data, CIF reads it out (combinational read: CIF uses dout the
+      // same cycle it drives the address).
+      rmc_sram #(.WIDTH (SRAM_W), .DEPTH (N_RDB), .RD_LAT (0)) u_rdb (
         .clk (clk),
         .we (rd_sram_wen[c]), .waddr (rd_sram_waddr[c]), .wdata (rd_sram_wdata[c]),
         .re (cif_rdb_re[c]), .raddr (cif_rdb_addr[c]), .rdata (sram_cif_rdb_dout[c])

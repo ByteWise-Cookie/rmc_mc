@@ -35,6 +35,10 @@ module tb_top import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timing
   );
 
   always #5 clk = ~clk;
+
+  // simple PHY read-data model: echo the controller's capture window back as valid, with a fixed pattern.
+  always_comb dfi_rdv = dfi_rden;
+
   int errs=0;
   task chk(input logic c, input string m);
     if (!c) begin $display("  FAIL: %s", m); errs++; end else $display("  ok  : %s", m);
@@ -47,7 +51,7 @@ module tb_top import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timing
     awid=0; awaddr=0; awlen=0; awsize=0; awburst=0; awvalid=0;
     wdata=0; wstrb=0; wlast=0; wvalid=0; bready=1;
     arid=0; araddr=0; arlen=0; arsize=0; arburst=0; arvalid=0; rready=1;
-    dfi_rd='0; dfi_rdv='0; dfi_rdcs='0;
+    dfi_rd={16{32'hC0FFEE55}}; dfi_rdcs='0;     // PHY return pattern; dfi_rdv driven by the model above
     rstn=0; step; step; rstn=1; step;
 
     $display("[1] AXI write: AW + W beat (addr 0 -> ch0/rank0/bank0)");
@@ -70,6 +74,28 @@ module tb_top import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timing
     chk(got_b==1, "bvalid returned (write completed end-to-end)");
     chk(bid==8'hA5, "bid matches the issued awid");
     chk(bresp==2'b00, "bresp OKAY");
+
+    $display("[3] AXI read to the same line (row now open -> row-hit RD CAS)");
+    arid=8'hB7; araddr=48'h0; arlen=0; arsize=3'd6; arburst=2'b01; arvalid=1;
+    cyc=0; while(!(arready===1'b1) && cyc<30) begin step; cyc++; end
+    chk(arready==1, "arready seen");
+    step; arvalid=0;
+
+    $display("[4] await R data (read round-trip: RD CAS -> PHY capture -> RDB -> CIF)");
+    begin
+      logic got_r; logic [IDW-1:0] r_id; logic [1:0] r_resp; logic r_last; logic [DW-1:0] r_data;
+      got_r=0; r_id=0; r_resp=0; r_last=0; r_data=0;
+      for (cyc=0; cyc<400; cyc++) begin
+        if (rvalid && rready) begin got_r=1; r_id=rid; r_resp=rresp; r_last=rlast; r_data=rdata; end
+        step;
+        if (got_r) break;
+      end
+      chk(got_r==1, "rvalid returned (read completed end-to-end)");
+      chk(r_id==8'hB7, "rid matches the issued arid");
+      chk(r_resp==2'b00, "rresp OKAY");
+      chk(r_last==1, "rlast on the single-beat read");
+      chk(r_data === {16{32'hC0FFEE55}}, "rdata = PHY return pattern (read data path intact)");
+    end
 
     if (errs==0) $display("TB_TOP: PASS");
     else         $display("TB_TOP: FAIL (%0d)", errs);
