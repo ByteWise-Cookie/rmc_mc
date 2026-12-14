@@ -43,6 +43,18 @@ module tb_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timin
     .dfi_sched_accept(accept), .wr_busy(wr_busy), .wr_done(wr_done), .rd_busy(rd_busy), .rd_done(rd_done)
   );
 
+  // behavioral DRAM on this channel's DFI (so reads actually complete; p0 only at gear 1:1)
+  logic [63:0] m_rd; logic m_rdv;
+  always_comb begin
+    dfi_rd = '0; dfi_rd[63:0] = m_rd;
+    dfi_rdv = '0; dfi_rdv[0] = m_rdv;
+  end
+  dram_dfi_bhv #(.CA_W(CA_W)) u_dram (
+    .mclk(mclk), .mrstn(mrstn),
+    .ca(dfi_addr[CA_W-1:0]), .cs(dfi_cs[N_CS-1:0]), .wrdata(dfi_wd[63:0]),
+    .wrdata_en(dfi_wren[0]), .rddata_en(dfi_rden[0]), .rddata(m_rd), .rddata_valid(m_rdv)
+  );
+
   always #5 mclk = ~mclk;
   int errs=0;
   task chk(input logic c, input string m);
@@ -57,7 +69,7 @@ module tb_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timin
   initial begin
     timing=RMC_TIMING_DFLT; gear_cfg=2'd0; run_cap=0; twrl=8'd20; twrd=8'd4; trdl=8'd24;  // 1:1 so tRCD = mclk cycles
     rdv='0; wrv='0; rdl='0; wrl='0; rdrob='0; wrrob='0; rds='0; wrs='0; rdt='0; wrt='0;
-    wd_rdata='0; wd_rmask='0; dfi_rd='0; dfi_rdv='0; dfi_rdcs='0;
+    wd_rdata='0; wd_rmask='0; dfi_rdcs='0;
     mrstn=0; step; step; mrstn=1; step;
 
     $display("[1] push one write (rank0 bank0 row 0x55 slot 0x7)");
@@ -77,6 +89,42 @@ module tb_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timin
     chk(saw_wrcas==1, "WR CAS emerged end-to-end");
     chk(got_slot=='d7, "WR CAS carried the WDB slot (0x7)");
     chk(cyc>40, "it waited roughly tRCD before the CAS");   // ACT opened, tRCD(46) gated the hit
+
+    $display("[3] push TWO reads to SAME bank/row (rank0 bank1 row 0x20, cols 4 and 8): expect 2 RD CAS");
+    begin
+      int rden_edges=0; logic rden_d=0;
+      // enqueue both reads back-to-back
+      rdl[0]=mkline(1,'h20,'h4); rdrob[0]='d2; rds[0]='d3; rdt[0]='d9; rdv[0]=1;
+      cyc=0; while (!(rdr[0]===1'b1) && cyc<20) begin step; cyc++; end
+      step;                                             // first accepted
+      rdl[0]=mkline(1,'h20,'h8); rdrob[0]='d2; rds[0]='d4; rdt[0]='d10;
+      cyc=0; while (!(rdr[0]===1'b1) && cyc<20) begin step; cyc++; end
+      step; rdv[0]=0;                                    // second accepted
+      // run, count read-CAS windows (rising edge of dfi_rden[0]); both reads must issue (pipelined)
+      for (cyc=0; cyc<400; cyc++) begin
+        if (dfi_rden[0] && !rden_d) rden_edges++;
+        rden_d = dfi_rden[0];
+        step;
+      end
+      chk(rden_edges==2, "both same-row reads issued a RD CAS (pipelined)");
+    end
+
+    $display("[4] push TWO writes to SAME bank/row (rank0 bank2 row 0x30, cols 4,8): expect 2 WR data bursts");
+    begin int wren_edges=0; logic wren_d=0;
+      wrl[0]=mkline(2,'h30,'h4); wrrob[0]='d3; wrs[0]='d5; wrt[0]='d11; wrv[0]=1;
+      cyc=0; while (!(wrr[0]===1'b1) && cyc<20) begin step; cyc++; end
+      step;
+      wrl[0]=mkline(2,'h30,'h8); wrrob[0]='d3; wrs[0]='d6; wrt[0]='d12;
+      cyc=0; while (!(wrr[0]===1'b1) && cyc<20) begin step; cyc++; end
+      step; wrv[0]=0;
+      for (cyc=0; cyc<300; cyc++) begin
+        if (dfi_wren[0] && !wren_d) wren_edges++;
+        wren_d = dfi_wren[0];
+        step;
+      end
+      $display("    diag: write-data bursts = %0d", wren_edges);
+      chk(wren_edges==2, "both same-row writes streamed a WR data burst");
+    end
 
     if (errs==0) $display("TB_CHAN: PASS");
     else         $display("TB_CHAN: FAIL (%0d)", errs);
