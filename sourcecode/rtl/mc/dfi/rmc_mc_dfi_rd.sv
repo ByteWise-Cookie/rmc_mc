@@ -6,7 +6,12 @@
 // launch->capture offset is the DATASHEET-REF part: CL/RL + tphy_rdlat (DFI 5.2 read timing); the
 // per-gear capture map is the gear_mask and the lane assembly is shift_ctl / wr_en_ctl in the image.
 //
-// SKELETON: ports + counters/storage; tap align / capture / assemble logic are TODO.
+// Reads PIPELINE: the scheduler issues RD CAS commands tCCD apart while earlier reads are still in
+// flight, so several reads are outstanding at once (RL / tCCD deep). A launched read is enqueued with
+// its absolute data-due time (now + RL) and its RD-SRAM slot; a single capture engine services the
+// queue head when its data arrives, and the RD-SRAM writeback is pipelined one cycle behind the last
+// beat so the engine is free to capture the next read's burst back-to-back (bursts never overlap on
+// the DQ bus: tCCD >= BL/2 = capture length).
 
 module rmc_mc_dfi_rd import rmc_cfg_pkg::*; import rmc_mc_timing_pkg::*; #(
   parameter  int G         = 1,                        // DFI gear
@@ -46,59 +51,110 @@ module rmc_mc_dfi_rd import rmc_cfg_pkg::*; import rmc_mc_timing_pkg::*; #(
   output logic                         rd_done          // line landed in RD-SRAM
 );
 
-  // read pipeline state
   // GEAR-general fill: capture G phases per mclk into the line (phase p -> beat base+p), chunk gated
-  // by the lead valid. BEATS/G chunks assemble the 512b line, then one RD-SRAM write.
+  // by the lead valid. BEATS/G chunks assemble the 512b line.
   localparam int BASE_W = $clog2(BEATS+1);               // 0..BEATS
+  localparam int OUTST  = 16;                            // max reads in flight (>= RL/tCCD); sized not to overflow
+  localparam int OPW    = (OUTST > 1) ? $clog2(OUTST) : 1;
+  localparam int TW     = 10;                            // time-base width (covers cl + tphy_rdlat)
 
-  typedef enum logic [1:0] { R_IDLE, R_WAIT, R_CAPTURE, R_WRITE } rd_state_e;
-  rd_state_e            state_q;
-  logic [7:0]           rd_tap_q;       // launch -> capture-window countdown (cl + tphy_rdlat, mclk units)
-  logic [BASE_W-1:0]    base_q;         // first-phase beat index this chunk
-  logic [LINE_BITS-1:0] rd_asm_q;       // assembled line
-  logic [RPTR_W-1:0]    rd_ptr_q;
+  // pending-read queue: per-entry countdown to the data-capture window (floors at 0, so an overdue head
+  // is never missed while the engine captures an earlier read) + RD-SRAM slot, in issue order
+  logic [7:0]        tap_q  [OUTST];
+  logic [RPTR_W-1:0] slot_q [OUTST];
+  logic [OPW-1:0]    head_q, tail_q;
+  logic [OPW:0]      cnt_q;
+  wire pend_empty = (cnt_q == '0);
+  wire pend_full  = (cnt_q == (OPW+1)'(OUTST));
 
-  wire capturing  = (state_q == R_CAPTURE);
+  // capture engine (single; bursts do not overlap on the DQ bus)
+  typedef enum logic [0:0] { C_IDLE, C_CAP } cst_e;
+  cst_e                 cst_q;
+  logic [BASE_W-1:0]    base_q;
+  logic [LINE_BITS-1:0] rd_asm_q;
+  logic [RPTR_W-1:0]    cap_slot_q;
+
+  wire capturing  = (cst_q == C_CAP);
   wire chunk_valid= dfi_rddata_valid[0];                 // lead phase marks the chunk arrival
   wire last_chunk = (base_q + BASE_W'(G)) >= BASE_W'(BEATS);
+  wire head_due   = !pend_empty && (tap_q[head_q] == 8'd0);
+  wire launch     = sched_rd_launch;
+
+  // this cycle's assembled line (current beats merged); used both to advance rd_asm_q and, on the last
+  // chunk, to hand the finished line to the pipelined writeback register
+  logic [LINE_BITS-1:0] asm_next;
+  always_comb begin
+    asm_next = rd_asm_q;
+    if (capturing && chunk_valid)
+      for (int p = 0; p < G; p++) begin
+        automatic int unsigned bi = base_q + p;
+        if ((bi < BEATS) && dfi_rddata_valid[p])
+          asm_next[bi*PH_DATA_W +: PH_DATA_W] = dfi_rddata[p*PH_DATA_W +: PH_DATA_W];
+      end
+  end
+  wire cap_finish = capturing && chunk_valid && last_chunk;
+
+  // pipelined writeback (one cycle behind the last beat, so the engine is free for the next burst)
+  logic                 wb_v_q;
+  logic [RPTR_W-1:0]    wb_slot_q;
+  logic [LINE_BITS-1:0] wb_line_q;
 
   always_ff @(posedge mclk or negedge mrstn) begin
     if (!mrstn) begin
-      state_q <= R_IDLE; rd_tap_q <= '0; base_q <= '0; rd_asm_q <= '0; rd_ptr_q <= '0;
-    end else unique case (state_q)
-      R_IDLE: if (sched_rd_launch) begin
-                rd_ptr_q <= sched_rd_ptr;
-                rd_tap_q <= 8'(timing.cl) + tphy_rdlat;   // RL alignment; TODO sub-mclk phase offset
-                state_q  <= R_WAIT;
-              end
-      R_WAIT: if (rd_tap_q <= 8'd1) begin
-                base_q  <= '0;
-                state_q <= R_CAPTURE;
-              end else rd_tap_q <= rd_tap_q - 8'd1;
-      R_CAPTURE: if (chunk_valid) begin
-                for (int p = 0; p < G; p++) begin
-                  automatic int unsigned bi = base_q + p;
-                  if ((bi < BEATS) && dfi_rddata_valid[p])
-                    rd_asm_q[bi*PH_DATA_W +: PH_DATA_W] <= dfi_rddata[p*PH_DATA_W +: PH_DATA_W];
+      head_q <= '0; tail_q <= '0; cnt_q <= '0;
+      cst_q <= C_IDLE; base_q <= '0; rd_asm_q <= '0; cap_slot_q <= '0;
+      wb_v_q <= 1'b0; wb_slot_q <= '0; wb_line_q <= '0;
+      for (int k = 0; k < OUTST; k++) tap_q[k] <= '0;
+    end else begin
+      // advance every pending entry's countdown (floor at 0; overdue head waits, never missed)
+      for (int k = 0; k < OUTST; k++) if (tap_q[k] != 8'd0) tap_q[k] <= tap_q[k] - 8'd1;
+
+      // enqueue a launched read with its capture delay (sized so pend_full never trips in practice)
+      if (launch && !pend_full) begin
+        tap_q [tail_q] <= 8'(timing.cl) + tphy_rdlat;
+        slot_q[tail_q] <= sched_rd_ptr;
+        tail_q <= tail_q + 1'b1;
+      end
+
+      // capture engine
+      unique case (cst_q)
+        C_IDLE: if (head_due) begin
+                  cap_slot_q <= slot_q[head_q];
+                  base_q     <= '0;
+                  cst_q      <= C_CAP;
                 end
-                if (last_chunk) state_q <= R_WRITE;        // last chunk captured this cycle
-                else            base_q  <= base_q + BASE_W'(G);
-              end
-      R_WRITE: state_q <= R_IDLE;                               // one-cycle RD-SRAM write
-      default: state_q <= R_IDLE;
-    endcase
+        C_CAP:  if (chunk_valid) begin
+                  rd_asm_q <= asm_next;
+                  if (last_chunk) cst_q <= C_IDLE;           // free immediately; writeback pipelined
+                  else            base_q <= base_q + BASE_W'(G);
+                end
+        default: cst_q <= C_IDLE;
+      endcase
+
+      // pop head + hand the finished line to the writeback register
+      wb_v_q <= cap_finish;
+      if (cap_finish) begin
+        wb_slot_q <= cap_slot_q;
+        wb_line_q <= asm_next;
+        head_q    <= head_q + 1'b1;
+      end
+
+      // occupancy (push and pop may coincide)
+      cnt_q <= cnt_q + ((launch && !pend_full) ? (OPW+1)'(1) : '0)
+                     - (cap_finish            ? (OPW+1)'(1) : '0);
+    end
   end
 
-  // DFI read-capture window: hold rddata_en across the expected burst (PHY returns data+valid in it).
-  // TODO: precise en-lead vs valid phase offset; qualify/skew per gear (shift_ctl, wr_en_ctl).
+  // DFI read-capture window: high across the burst. Rises exactly with `capturing` so the first captured
+  // beat (base 0) aligns to the PHY's first returned beat. TODO: precise en-lead/valid phase per gear.
   assign dfi_rddata_en = {G{capturing}};
 
-  // RD-SRAM write: land the assembled line one cycle after the last beat
-  assign rd_sram_wen   = (state_q == R_WRITE);
-  assign rd_sram_waddr = rd_ptr_q;
-  assign rd_sram_wdata = rd_asm_q;
+  // RD-SRAM write: pipelined one cycle behind the last beat
+  assign rd_sram_wen   = wb_v_q;
+  assign rd_sram_waddr = wb_slot_q;
+  assign rd_sram_wdata = wb_line_q;
 
-  assign rd_busy = (state_q != R_IDLE);
-  assign rd_done = (state_q == R_WRITE);
+  assign rd_busy = (cst_q != C_IDLE) || !pend_empty || wb_v_q;
+  assign rd_done = wb_v_q;
 
 endmodule : rmc_mc_dfi_rd

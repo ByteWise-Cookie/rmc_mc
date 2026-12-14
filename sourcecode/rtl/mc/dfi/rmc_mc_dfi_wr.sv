@@ -6,7 +6,11 @@
 // part: WL + tphy_wrlat + tphy_wrdata (DFI 5.2 write timing); the phase map is the gear_mask.
 // Reference image: write_handler + wr_tap/burst_counter + write_burst/gear_splitter + gear_mask.
 //
-// SKELETON: ports + counters/storage; tap align / burst / gear-split logic are TODO.
+// Writes PIPELINE: the scheduler issues WR CAS commands tCCD apart while earlier writes are still
+// draining, so several writes are outstanding at once. A launched write is enqueued with its WD-SRAM
+// slot, rank and absolute burst-due time (now + WL); a single burst engine services the queue head
+// when its time arrives, fetching the line just-in-time from WD-SRAM and streaming BL/2 beats. Bursts
+// never overlap on the DQ bus (tCCD >= BL/2), so one engine suffices and the queue holds only tags.
 
 module rmc_mc_dfi_wr import rmc_cfg_pkg::*; import rmc_mc_timing_pkg::*; #(
   parameter  int G         = 1,                        // DFI gear
@@ -53,47 +57,76 @@ module rmc_mc_dfi_wr import rmc_cfg_pkg::*; import rmc_mc_timing_pkg::*; #(
   // GEAR-general fill: emit G data phases per mclk (p0..p(G-1)) from the line, over BEATS/G mclks.
   // base = beat index of this mclk's first phase; phase p drives beat (base+p) while < BEATS.
   localparam int BASE_W = $clog2(BEATS+1);     // 0..BEATS
+  localparam int OUTST  = 16;                  // max writes in flight (>= WL/tCCD); sized not to overflow
+  localparam int OPW    = (OUTST > 1) ? $clog2(OUTST) : 1;
+  localparam int TW     = 10;                  // time-base width (covers cwl + tphy_wrlat)
 
-  typedef enum logic [1:0] { W_IDLE, W_WAIT, W_BURST } wr_state_e;
+  // pending-write queue: per-entry countdown to burst time (floors at 0, so an overdue head is never
+  // missed while the engine is busy with an earlier burst) + WD-SRAM slot + rank, in issue order
+  logic [7:0]        tap_q  [OUTST];
+  logic [WPTR_W-1:0] slot_q [OUTST];
+  logic [RANK_W-1:0] rnk_q  [OUTST];
+  logic [OPW-1:0]    head_q, tail_q;
+  logic [OPW:0]      cnt_q;
+  wire pend_empty = (cnt_q == '0);
+  wire pend_full  = (cnt_q == (OPW+1)'(OUTST));
+
+  // burst engine (single; bursts do not overlap on the DQ bus)
+  typedef enum logic [1:0] { W_IDLE, W_FETCH, W_BURST } wr_state_e;
   wr_state_e             state_q;
-  logic [7:0]            wr_tap_q;      // launch -> first wrdata beat countdown (tphy_wrlat, mclk units)
   logic [BASE_W-1:0]     base_q;        // first-phase beat index this mclk
-  logic                  fetch_q;       // WD-SRAM read issued last cycle; latch rdata this cycle
   logic [LINE_BITS-1:0]  wr_data_q;     // latched line from WD-SRAM
   logic [LINE_BYTES-1:0] wr_mask_q;
   logic [RANK_W-1:0]     wr_rank_q;
 
-  wire launch   = (state_q == W_IDLE) & sched_wr_launch;
-  wire bursting = (state_q == W_BURST);
+  wire launch    = sched_wr_launch;
+  wire bursting  = (state_q == W_BURST);
   wire last_mclk = bursting & ((base_q + BASE_W'(G)) >= BASE_W'(BEATS));   // this mclk covers the last beat
+  wire head_due  = !pend_empty && (tap_q[head_q] == 8'd0);
+  wire fetch_go  = (state_q == W_IDLE) & head_due;    // issue WD-SRAM read this cycle, latch next
 
   always_ff @(posedge mclk or negedge mrstn) begin
     if (!mrstn) begin
-      state_q <= W_IDLE; wr_tap_q <= '0; base_q <= '0; fetch_q <= 1'b0;
-      wr_data_q <= '0; wr_mask_q <= '0; wr_rank_q <= '0;
+      head_q <= '0; tail_q <= '0; cnt_q <= '0;
+      state_q <= W_IDLE; base_q <= '0; wr_data_q <= '0; wr_mask_q <= '0; wr_rank_q <= '0;
+      for (int k = 0; k < OUTST; k++) tap_q[k] <= '0;
     end else begin
-      fetch_q <= launch;                         // data valid the cycle after the read is issued
-      if (fetch_q) begin wr_data_q <= wd_sram_rdata; wr_mask_q <= wd_sram_rmask; end
+      // advance every pending entry's countdown (floor at 0; overdue head waits, never missed)
+      for (int k = 0; k < OUTST; k++) if (tap_q[k] != 8'd0) tap_q[k] <= tap_q[k] - 8'd1;
+
+      // enqueue a launched write with its burst delay (sized so pend_full never trips in practice)
+      if (launch && !pend_full) begin
+        tap_q [tail_q] <= 8'(timing.cwl) + tphy_wrlat;
+        slot_q[tail_q] <= sched_wr_ptr;
+        rnk_q [tail_q] <= sched_wr_rank;
+        tail_q <= tail_q + 1'b1;
+      end
+
       unique case (state_q)
-        W_IDLE: if (sched_wr_launch) begin
-                  wr_rank_q <= sched_wr_rank;
-                  wr_tap_q  <= tphy_wrlat;        // TODO: tphy_wrdata en->data lead + sub-mclk phase offset
-                  state_q   <= W_WAIT;
-                end
-        W_WAIT: if (wr_tap_q <= 8'd1) begin
-                  base_q  <= '0;
-                  state_q <= W_BURST;
-                end else wr_tap_q <= wr_tap_q - 8'd1;
-        W_BURST: if (last_mclk) state_q <= W_IDLE;
+        W_IDLE:  if (head_due) begin
+                   wr_rank_q <= rnk_q[head_q];     // WD-SRAM read issued this cycle (fetch_go), data next
+                   state_q   <= W_FETCH;
+                 end
+        W_FETCH: begin
+                   wr_data_q <= wd_sram_rdata;     // line + mask ready the cycle after ren
+                   wr_mask_q <= wd_sram_rmask;
+                   base_q    <= '0;
+                   state_q   <= W_BURST;
+                 end
+        W_BURST: if (last_mclk) begin state_q <= W_IDLE; head_q <= head_q + 1'b1; end
                  else           base_q  <= base_q + BASE_W'(G);
         default: state_q <= W_IDLE;
       endcase
+
+      // occupancy (push and pop may coincide)
+      cnt_q <= cnt_q + ((launch && !pend_full)        ? (OPW+1)'(1) : '0)
+                     - ((bursting && last_mclk)       ? (OPW+1)'(1) : '0);
     end
   end
 
-  // WD-SRAM read: issue at launch
-  assign wd_sram_ren   = launch;
-  assign wd_sram_raddr = sched_wr_ptr;
+  // WD-SRAM read: issue just-in-time when the head write's burst comes due
+  assign wd_sram_ren   = fetch_go;
+  assign wd_sram_raddr = slot_q[head_q];
 
   // per-phase data slices (phase p -> beat base+p). TODO (subchannel map): PH_DATA_W = 2*DQ_W = one 32b
   // subchannel x 2 beats; confirm whether the channel's two subchannels pack into one phase before 2nd use.
