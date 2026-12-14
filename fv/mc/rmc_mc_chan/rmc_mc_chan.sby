@@ -1,0 +1,44 @@
+# rmc_mc_chan integration smoke. Run from fv/:  make chan [T=<task>]
+# Small cam pool (DEPTH=4, TS_W=4) to stay tractable; N_BANK is a pkg constant. Checks the bus bundle
+# the channel emits is a legal co-issue bundle + the fabric DQ gate is honored. Gear left at G=4 so the
+# co-issue covers are reachable.
+
+[tasks]
+bmc
+cover
+
+[options]
+bmc:   mode bmc
+bmc:   depth 8
+cover: mode cover
+cover: depth 12
+
+[engines]
+smtbmc bitwuzla
+
+[script]
+plugin -i slang
+read_slang --top rmc_mc_chan --no-implicit-memories -D FORMAL -G DEPTH=4 -G TS_W=4 \
+  rmc_cfg_pkg.sv rmc_cmd_pkg.sv rmc_mc_timing_pkg.sv \
+  rmc_mc_timing_fab.sv rmc_mc_req_cam.sv rmc_mc_bank.sv rmc_mc_req_sched.sv rmc_mc_rank_d_abr.sv \
+  rmc_mc_dfi_cmd.sv rmc_mc_dfi_wr.sv rmc_mc_dfi_rd.sv rmc_mc_dfi_top.sv \
+  rmc_mc_chan.sv rmc_mc_chan_fv.sv rmc_mc_chan_bind.sv
+prep -top rmc_mc_chan
+async2sync
+
+[files]
+../sourcecode/rtl/pkg/rmc_cfg_pkg.sv
+../sourcecode/rtl/pkg/rmc_cmd_pkg.sv
+../sourcecode/rtl/pkg/rmc_mc_timing_pkg.sv
+../sourcecode/rtl/mc/rmc_mc_timing_fab.sv
+../sourcecode/rtl/mc/rmc_mc_req_cam.sv
+../sourcecode/rtl/mc/rmc_mc_bank.sv
+../sourcecode/rtl/mc/rmc_mc_req_sched.sv
+../sourcecode/rtl/mc/rmc_mc_rank_d_abr.sv
+../sourcecode/rtl/mc/dfi/rmc_mc_dfi_cmd.sv
+../sourcecode/rtl/mc/dfi/rmc_mc_dfi_wr.sv
+../sourcecode/rtl/mc/dfi/rmc_mc_dfi_rd.sv
+../sourcecode/rtl/mc/dfi/rmc_mc_dfi_top.sv
+../sourcecode/rtl/mc/rmc_mc_chan.sv
+mc/rmc_mc_chan/rmc_mc_chan_fv.sv
+mc/rmc_mc_chan/rmc_mc_chan_bind.sv

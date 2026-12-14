@@ -23,8 +23,9 @@ SBY_dfird  := mc/rmc_mc_dfi_rd/rmc_mc_dfi_rd.sby
 SBY_timingfab := mc/rmc_mc_timing_fab/rmc_mc_timing_fab.sby
 SBY_rankabr   := mc/rmc_mc_rank_d_abr/rmc_mc_rank_d_abr.sby
 SBY_reqsched  := mc/rmc_mc_req_sched/rmc_mc_req_sched.sby
+SBY_chan      := mc/rmc_mc_chan/rmc_mc_chan.sby
 
-MODULES := reqcam bank dficmd dfiwr dfird timingfab rankabr reqsched
+MODULES := reqcam bank dficmd dfiwr dfird timingfab rankabr reqsched chan
 
 .PHONY: all $(MODULES) traces wave clean
 all: $(MODULES)
