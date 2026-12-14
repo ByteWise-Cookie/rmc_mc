@@ -94,41 +94,86 @@ module rmc_mc_dfi_top import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_m
 );
 
   rmc_mc_dfi_cmd #(.G (G), .CA_W (CA_W)) u_cmd (
-    .mclk (mclk), .mrstn (mrstn),
-    .gear_cfg (gear_cfg),
-    .sched_cmd0_valid (sched_cmd0_valid), .sched_cmd0 (sched_cmd0), .sched_cmd0_rank (sched_cmd0_rank),
-    .sched_cmd0_bg (sched_cmd0_bg), .sched_cmd0_ba (sched_cmd0_ba), .sched_cmd0_row (sched_cmd0_row),
-    .sched_cmd0_col (sched_cmd0_col), .sched_cmd0_ap (sched_cmd0_ap),
-    .sched_cmd1_valid (sched_cmd1_valid), .sched_cmd1 (sched_cmd1), .sched_cmd1_rank (sched_cmd1_rank),
-    .sched_cmd1_bg (sched_cmd1_bg), .sched_cmd1_ba (sched_cmd1_ba), .sched_cmd1_row (sched_cmd1_row),
-    .sched_cmd1_col (sched_cmd1_col), .sched_cmd1_ap (sched_cmd1_ap),
+    // inputs
+    .mclk                 (mclk),
+    .mrstn                (mrstn),
+    .gear_cfg             (gear_cfg),
+    .sched_cmd0_valid     (sched_cmd0_valid),
+    .sched_cmd0           (sched_cmd0),
+    .sched_cmd0_rank      (sched_cmd0_rank),
+    .sched_cmd0_bg        (sched_cmd0_bg),
+    .sched_cmd0_ba        (sched_cmd0_ba),
+    .sched_cmd0_row       (sched_cmd0_row),
+    .sched_cmd0_col       (sched_cmd0_col),
+    .sched_cmd0_ap        (sched_cmd0_ap),
+    .sched_cmd1_valid     (sched_cmd1_valid),
+    .sched_cmd1           (sched_cmd1),
+    .sched_cmd1_rank      (sched_cmd1_rank),
+    .sched_cmd1_bg        (sched_cmd1_bg),
+    .sched_cmd1_ba        (sched_cmd1_ba),
+    .sched_cmd1_row       (sched_cmd1_row),
+    .sched_cmd1_col       (sched_cmd1_col),
+    .sched_cmd1_ap        (sched_cmd1_ap),
 
-    .dfi_address (dfi_address), .dfi_cs (dfi_cs), .dfi_act_n (dfi_act_n), .dfi_cke (dfi_cke),
-    .dfi_odt (dfi_odt), .dfi_parity_in (dfi_parity_in), .dfi_reset_n (dfi_reset_n),
+    // outputs
+    .dfi_address          (dfi_address),
+    .dfi_cs               (dfi_cs),
+    .dfi_act_n            (dfi_act_n),
+    .dfi_cke              (dfi_cke),
+    .dfi_odt              (dfi_odt),
+    .dfi_parity_in        (dfi_parity_in),
+    .dfi_reset_n          (dfi_reset_n),
     .dfi_dram_clk_disable (dfi_dram_clk_disable),
-    .dfi_sched_ca_busy (dfi_sched_ca_busy), .dfi_sched_accept (dfi_sched_accept)
+    .dfi_sched_ca_busy    (dfi_sched_ca_busy),
+    .dfi_sched_accept     (dfi_sched_accept)
   );
 
   rmc_mc_dfi_wr #(.G (G), .PH_DATA_W (PH_DATA_W)) u_wr (
-    .mclk (mclk), .mrstn (mrstn),
-    .gear_cfg (gear_cfg), .timing (timing), .tphy_wrlat (tphy_wrlat), .tphy_wrdata (tphy_wrdata),
-    .sched_wr_launch (sched_wr_launch), .sched_wr_ptr (sched_wr_ptr), .sched_wr_rank (sched_wr_rank),
-    .wd_sram_rdata (wd_sram_rdata), .wd_sram_rmask (wd_sram_rmask),
+    // inputs
+    .mclk            (mclk),
+    .mrstn           (mrstn),
+    .gear_cfg        (gear_cfg),
+    .timing          (timing),
+    .tphy_wrlat      (tphy_wrlat),
+    .tphy_wrdata     (tphy_wrdata),
+    .sched_wr_launch (sched_wr_launch),
+    .sched_wr_ptr    (sched_wr_ptr),
+    .sched_wr_rank   (sched_wr_rank),
+    .wd_sram_rdata   (wd_sram_rdata),
+    .wd_sram_rmask   (wd_sram_rmask),
 
-    .wd_sram_ren (wd_sram_ren), .wd_sram_raddr (wd_sram_raddr),
-    .dfi_wrdata_en (dfi_wrdata_en), .dfi_wrdata (dfi_wrdata), .dfi_wrdata_mask (dfi_wrdata_mask),
-    .dfi_wrdata_cs (dfi_wrdata_cs), .wr_busy (wr_busy), .wr_done (wr_done)
+    // outputs
+    .wd_sram_ren     (wd_sram_ren),
+    .wd_sram_raddr   (wd_sram_raddr),
+    .dfi_wrdata_en   (dfi_wrdata_en),
+    .dfi_wrdata      (dfi_wrdata),
+    .dfi_wrdata_mask (dfi_wrdata_mask),
+    .dfi_wrdata_cs   (dfi_wrdata_cs),
+    .wr_busy         (wr_busy),
+    .wr_done         (wr_done)
   );
 
   rmc_mc_dfi_rd #(.G (G), .PH_DATA_W (PH_DATA_W)) u_rd (
-    .mclk (mclk), .mrstn (mrstn),
-    .gear_cfg (gear_cfg), .timing (timing), .tphy_rdlat (tphy_rdlat),
-    .sched_rd_launch (sched_rd_launch), .sched_rd_ptr (sched_rd_ptr), .sched_rd_rank (sched_rd_rank),
-    .dfi_rddata (dfi_rddata), .dfi_rddata_valid (dfi_rddata_valid), .dfi_rddata_cs (dfi_rddata_cs),
+    // inputs
+    .mclk             (mclk),
+    .mrstn            (mrstn),
+    .gear_cfg         (gear_cfg),
+    .timing           (timing),
+    .tphy_rdlat       (tphy_rdlat),
+    .sched_rd_launch  (sched_rd_launch),
+    .sched_rd_ptr     (sched_rd_ptr),
+    .sched_rd_rank    (sched_rd_rank),
+    .dfi_rddata       (dfi_rddata),
+    .dfi_rddata_valid (dfi_rddata_valid),
+    .dfi_rddata_cs    (dfi_rddata_cs),
 
-    .dfi_rddata_en (dfi_rddata_en),
-    .rd_sram_wen (rd_sram_wen), .rd_sram_waddr (rd_sram_waddr), .rd_sram_wdata (rd_sram_wdata),
-    .rd_busy (rd_busy), .rd_done (rd_done)
+    // outputs
+    .dfi_rddata_en    (dfi_rddata_en),
+    .rd_sram_wen      (rd_sram_wen),
+    .rd_sram_waddr    (rd_sram_waddr),
+    .rd_sram_wdata    (rd_sram_wdata),
+    .rd_busy          (rd_busy),
+    .rd_done          (rd_done)
   );
 
 endmodule : rmc_mc_dfi_top
