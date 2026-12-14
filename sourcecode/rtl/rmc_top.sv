@@ -142,26 +142,63 @@ module rmc_top import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timin
 
   // ======================= CIF front end =======================
   rmc_cif u_cif (
-    .aclk (clk), .aresetn (rstn),
-    .awid (awid), .awaddr (awaddr), .awlen (awlen), .awsize (awsize), .awburst (awburst),
-    .awvalid (awvalid), .awready (awready),
-    .wdata (wdata), .wstrb (wstrb), .wlast (wlast), .wvalid (wvalid), .wready (wready),
-    .bid (bid), .bresp (bresp), .bvalid (bvalid), .bready (bready),
-    .arid (arid), .araddr (araddr), .arlen (arlen), .arsize (arsize), .arburst (arburst),
-    .arvalid (arvalid), .arready (arready),
-    .rid (rid), .rdata (rdata), .rresp (rresp), .rlast (rlast), .rvalid (rvalid), .rready (rready),
-    .cif_mc_rd_req_valid (cif_mc_rd_req_valid), .mc_cif_rd_req_ready (mc_cif_rd_req_ready),
-    .cif_mc_rd_req_rob_index (cif_mc_rd_req_rob_index), .cif_mc_rd_req_daddr (cif_mc_rd_req_daddr),
-    .cif_mc_rd_req_slot (cif_mc_rd_req_slot),
-    .cif_mc_wr_req_valid (cif_mc_wr_req_valid), .mc_cif_wr_req_ready (mc_cif_wr_req_ready),
-    .cif_mc_wr_req_rob_index (cif_mc_wr_req_rob_index), .cif_mc_wr_req_daddr (cif_mc_wr_req_daddr),
-    .cif_mc_wr_req_slot (cif_mc_wr_req_slot),
-    .mc_cif_rd_cmpl_valid (mc_cif_rd_cmpl_valid), .mc_cif_rd_cmpl_rob_index (mc_cif_rd_cmpl_rob_index),
-    .mc_cif_rd_cmpl_err ('0),
-    .mc_cif_wr_cmpl_valid (mc_cif_wr_cmpl_valid), .mc_cif_wr_cmpl_rob_index (mc_cif_wr_cmpl_rob_index),
-    .mc_cif_wr_cmpl_err ('0),
-    .cif_wdb_we (cif_wdb_we), .cif_wdb_addr (cif_wdb_addr), .cif_wdb_din (cif_wdb_din), .cif_wdb_dstrb (cif_wdb_dstrb),
-    .cif_rdb_re (cif_rdb_re), .cif_rdb_addr (cif_rdb_addr), .sram_cif_rdb_dout (sram_cif_rdb_dout)
+    // inputs
+    .aclk                     (clk),
+    .aresetn                  (rstn),
+    .awid                     (awid),
+    .awaddr                   (awaddr),
+    .awlen                    (awlen),
+    .awsize                   (awsize),
+    .awburst                  (awburst),
+    .awvalid                  (awvalid),
+    .wdata                    (wdata),
+    .wstrb                    (wstrb),
+    .wlast                    (wlast),
+    .wvalid                   (wvalid),
+    .bready                   (bready),
+    .arid                     (arid),
+    .araddr                   (araddr),
+    .arlen                    (arlen),
+    .arsize                   (arsize),
+    .arburst                  (arburst),
+    .arvalid                  (arvalid),
+    .rready                   (rready),
+    .mc_cif_rd_req_ready      (mc_cif_rd_req_ready),
+    .mc_cif_wr_req_ready      (mc_cif_wr_req_ready),
+    .mc_cif_rd_cmpl_valid     (mc_cif_rd_cmpl_valid),
+    .mc_cif_rd_cmpl_rob_index (mc_cif_rd_cmpl_rob_index),
+    .mc_cif_rd_cmpl_err       ('0),
+    .mc_cif_wr_cmpl_valid     (mc_cif_wr_cmpl_valid),
+    .mc_cif_wr_cmpl_rob_index (mc_cif_wr_cmpl_rob_index),
+    .mc_cif_wr_cmpl_err       ('0),
+    .sram_cif_rdb_dout        (sram_cif_rdb_dout),
+
+    // outputs
+    .awready                  (awready),
+    .wready                   (wready),
+    .bid                      (bid),
+    .bresp                    (bresp),
+    .bvalid                   (bvalid),
+    .arready                  (arready),
+    .rid                      (rid),
+    .rdata                    (rdata),
+    .rresp                    (rresp),
+    .rlast                    (rlast),
+    .rvalid                   (rvalid),
+    .cif_mc_rd_req_valid      (cif_mc_rd_req_valid),
+    .cif_mc_rd_req_rob_index  (cif_mc_rd_req_rob_index),
+    .cif_mc_rd_req_daddr      (cif_mc_rd_req_daddr),
+    .cif_mc_rd_req_slot       (cif_mc_rd_req_slot),
+    .cif_mc_wr_req_valid      (cif_mc_wr_req_valid),
+    .cif_mc_wr_req_rob_index  (cif_mc_wr_req_rob_index),
+    .cif_mc_wr_req_daddr      (cif_mc_wr_req_daddr),
+    .cif_mc_wr_req_slot       (cif_mc_wr_req_slot),
+    .cif_wdb_we               (cif_wdb_we),
+    .cif_wdb_addr             (cif_wdb_addr),
+    .cif_wdb_din              (cif_wdb_din),
+    .cif_wdb_dstrb            (cif_wdb_dstrb),
+    .cif_rdb_re               (cif_rdb_re),
+    .cif_rdb_addr             (cif_rdb_addr)
   );
 
   // ======================= per-channel adapter + data SRAMs =======================
@@ -169,31 +206,56 @@ module rmc_top import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timin
   generate
     for (c = 0; c < NCH; c++) begin : g_ch
       rmc_mc_cif_adapter #(.TS_W (TS_W)) u_adapt (
-        .mclk (clk), .mrstn (rstn),
-        .cif_rd_req_valid (cif_mc_rd_req_valid[c]), .rd_req_ready (mc_cif_rd_req_ready[c]),
-        .cif_rd_req_rob (cif_mc_rd_req_rob_index[c]), .cif_rd_req_daddr (cif_mc_rd_req_daddr[c]),
-        .cif_rd_req_slot (cif_mc_rd_req_slot[c]),
-        .cif_wr_req_valid (cif_mc_wr_req_valid[c]), .wr_req_ready (mc_cif_wr_req_ready[c]),
-        .cif_wr_req_rob (cif_mc_wr_req_rob_index[c]), .cif_wr_req_daddr (cif_mc_wr_req_daddr[c]),
-        .cif_wr_req_slot (cif_mc_wr_req_slot[c]),
-        .rd_skid_valid (rd_skid_valid[c]), .rd_cam_ready (rd_cam_ready[c]),
-        .rd_skid_line (rd_skid_line[c]), .rd_skid_rob_idx (rd_skid_rob_idx[c]),
-        .rd_skid_slot (rd_skid_slot[c]), .rd_skid_ts (rd_skid_ts[c]),
-        .wr_skid_valid (wr_skid_valid[c]), .wr_cam_ready (wr_cam_ready[c]),
-        .wr_skid_line (wr_skid_line[c]), .wr_skid_rob_idx (wr_skid_rob_idx[c]),
-        .wr_skid_slot (wr_skid_slot[c]), .wr_skid_ts (wr_skid_ts[c]),
-        .cas_wr_fire (cas_wr_fire[c]), .cas_wr_slot (cas_wr_slot[c]),
-        .rd_sram_wen (rd_sram_wen[c]), .rd_sram_waddr (rd_sram_waddr[c]),
-        .rd_cmpl_valid (mc_cif_rd_cmpl_valid[c]), .rd_cmpl_rob (mc_cif_rd_cmpl_rob_index[c]),
-        .wr_cmpl_valid (mc_cif_wr_cmpl_valid[c]), .wr_cmpl_rob (mc_cif_wr_cmpl_rob_index[c])
+        // inputs
+        .mclk             (clk),
+        .mrstn            (rstn),
+        .cif_rd_req_valid (cif_mc_rd_req_valid[c]),
+        .cif_rd_req_rob   (cif_mc_rd_req_rob_index[c]),
+        .cif_rd_req_daddr (cif_mc_rd_req_daddr[c]),
+        .cif_rd_req_slot  (cif_mc_rd_req_slot[c]),
+        .cif_wr_req_valid (cif_mc_wr_req_valid[c]),
+        .cif_wr_req_rob   (cif_mc_wr_req_rob_index[c]),
+        .cif_wr_req_daddr (cif_mc_wr_req_daddr[c]),
+        .cif_wr_req_slot  (cif_mc_wr_req_slot[c]),
+        .rd_cam_ready     (rd_cam_ready[c]),
+        .wr_cam_ready     (wr_cam_ready[c]),
+        .cas_wr_fire      (cas_wr_fire[c]),
+        .cas_wr_slot      (cas_wr_slot[c]),
+        .rd_sram_wen      (rd_sram_wen[c]),
+        .rd_sram_waddr    (rd_sram_waddr[c]),
+
+        // outputs
+        .rd_req_ready     (mc_cif_rd_req_ready[c]),
+        .wr_req_ready     (mc_cif_wr_req_ready[c]),
+        .rd_skid_valid    (rd_skid_valid[c]),
+        .rd_skid_line     (rd_skid_line[c]),
+        .rd_skid_rob_idx  (rd_skid_rob_idx[c]),
+        .rd_skid_slot     (rd_skid_slot[c]),
+        .rd_skid_ts       (rd_skid_ts[c]),
+        .wr_skid_valid    (wr_skid_valid[c]),
+        .wr_skid_line     (wr_skid_line[c]),
+        .wr_skid_rob_idx  (wr_skid_rob_idx[c]),
+        .wr_skid_slot     (wr_skid_slot[c]),
+        .wr_skid_ts       (wr_skid_ts[c]),
+        .rd_cmpl_valid    (mc_cif_rd_cmpl_valid[c]),
+        .rd_cmpl_rob      (mc_cif_rd_cmpl_rob_index[c]),
+        .wr_cmpl_valid    (mc_cif_wr_cmpl_valid[c]),
+        .wr_cmpl_rob      (mc_cif_wr_cmpl_rob_index[c])
       );
 
       // WD buffer: CIF writes {strb,data}, MC reads it back.
       logic [WDB_W-1:0] wdb_dout;
       rmc_sram #(.WIDTH (WDB_W), .DEPTH (N_WDB)) u_wdb (
-        .clk (clk),
-        .we (cif_wdb_we[c]), .waddr (cif_wdb_addr[c]), .wdata ({cif_wdb_dstrb[c], cif_wdb_din[c]}),
-        .re (wd_sram_ren[c]), .raddr (wd_sram_raddr[c]), .rdata (wdb_dout)
+        // inputs
+        .clk   (clk),
+        .we    (cif_wdb_we[c]),
+        .waddr (cif_wdb_addr[c]),
+        .wdata ({cif_wdb_dstrb[c], cif_wdb_din[c]}),
+        .re    (wd_sram_ren[c]),
+        .raddr (wd_sram_raddr[c]),
+
+        // outputs
+        .rdata (wdb_dout)
       );
       assign wd_sram_rdata[c] = wdb_dout[SRAM_W-1:0];
       assign wd_sram_rmask[c] = wdb_dout[SRAM_W +: STRB_W];
@@ -201,33 +263,75 @@ module rmc_top import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timin
       // RD buffer: MC writes returned read data, CIF reads it out (combinational read: CIF uses dout the
       // same cycle it drives the address).
       rmc_sram #(.WIDTH (SRAM_W), .DEPTH (N_RDB), .RD_LAT (0)) u_rdb (
-        .clk (clk),
-        .we (rd_sram_wen[c]), .waddr (rd_sram_waddr[c]), .wdata (rd_sram_wdata[c]),
-        .re (cif_rdb_re[c]), .raddr (cif_rdb_addr[c]), .rdata (sram_cif_rdb_dout[c])
+        // inputs
+        .clk   (clk),
+        .we    (rd_sram_wen[c]),
+        .waddr (rd_sram_waddr[c]),
+        .wdata (rd_sram_wdata[c]),
+        .re    (cif_rdb_re[c]),
+        .raddr (cif_rdb_addr[c]),
+
+        // outputs
+        .rdata (sram_cif_rdb_dout[c])
       );
     end
   endgenerate
 
   // ======================= MC core =======================
   rmc_mc #(.G (G), .CA_W (CA_W), .PH_DATA_W (PH_DATA_W)) u_mc (
-    .mclk (clk), .mrstn (rstn),
-    .timing (timing), .gear_cfg (gear_cfg), .csr_run_cap (csr_run_cap),
-    .tphy_wrlat (tphy_wrlat), .tphy_wrdata (tphy_wrdata), .tphy_rdlat (tphy_rdlat),
-    .rd_skid_valid (rd_skid_valid), .rd_cam_ready (rd_cam_ready),
-    .rd_skid_line (rd_skid_line), .rd_skid_rob_idx (rd_skid_rob_idx),
-    .rd_skid_slot (rd_skid_slot), .rd_skid_ts (rd_skid_ts),
-    .wr_skid_valid (wr_skid_valid), .wr_cam_ready (wr_cam_ready),
-    .wr_skid_line (wr_skid_line), .wr_skid_rob_idx (wr_skid_rob_idx),
-    .wr_skid_slot (wr_skid_slot), .wr_skid_ts (wr_skid_ts),
-    .dfi_address (dfi_address), .dfi_cs (dfi_cs), .dfi_act_n (dfi_act_n), .dfi_cke (dfi_cke),
-    .dfi_odt (dfi_odt), .dfi_parity_in (dfi_parity_in), .dfi_reset_n (dfi_reset_n),
-    .dfi_dram_clk_disable (dfi_dram_clk_disable), .dfi_wrdata_en (dfi_wrdata_en), .dfi_wrdata (dfi_wrdata),
-    .dfi_wrdata_mask (dfi_wrdata_mask), .dfi_wrdata_cs (dfi_wrdata_cs), .dfi_rddata_en (dfi_rddata_en),
-    .dfi_rddata (dfi_rddata), .dfi_rddata_valid (dfi_rddata_valid), .dfi_rddata_cs (dfi_rddata_cs),
-    .wd_sram_ren (wd_sram_ren), .wd_sram_raddr (wd_sram_raddr), .wd_sram_rdata (wd_sram_rdata), .wd_sram_rmask (wd_sram_rmask),
-    .rd_sram_wen (rd_sram_wen), .rd_sram_waddr (rd_sram_waddr), .rd_sram_wdata (rd_sram_wdata),
-    .cas_wr_fire (cas_wr_fire), .cas_wr_slot (cas_wr_slot),
-    .dfi_sched_accept (dfi_sched_accept), .wr_busy (wr_busy), .wr_done (wr_done), .rd_busy (rd_busy), .rd_done (rd_done)
+    // inputs
+    .mclk                 (clk),
+    .mrstn                (rstn),
+    .timing               (timing),
+    .gear_cfg             (gear_cfg),
+    .csr_run_cap          (csr_run_cap),
+    .tphy_wrlat           (tphy_wrlat),
+    .tphy_wrdata          (tphy_wrdata),
+    .tphy_rdlat           (tphy_rdlat),
+    .rd_skid_valid        (rd_skid_valid),
+    .rd_skid_line         (rd_skid_line),
+    .rd_skid_rob_idx      (rd_skid_rob_idx),
+    .rd_skid_slot         (rd_skid_slot),
+    .rd_skid_ts           (rd_skid_ts),
+    .wr_skid_valid        (wr_skid_valid),
+    .wr_skid_line         (wr_skid_line),
+    .wr_skid_rob_idx      (wr_skid_rob_idx),
+    .wr_skid_slot         (wr_skid_slot),
+    .wr_skid_ts           (wr_skid_ts),
+    .dfi_rddata           (dfi_rddata),
+    .dfi_rddata_valid     (dfi_rddata_valid),
+    .dfi_rddata_cs        (dfi_rddata_cs),
+    .wd_sram_rdata        (wd_sram_rdata),
+    .wd_sram_rmask        (wd_sram_rmask),
+
+    // outputs
+    .rd_cam_ready         (rd_cam_ready),
+    .wr_cam_ready         (wr_cam_ready),
+    .dfi_address          (dfi_address),
+    .dfi_cs               (dfi_cs),
+    .dfi_act_n            (dfi_act_n),
+    .dfi_cke              (dfi_cke),
+    .dfi_odt              (dfi_odt),
+    .dfi_parity_in        (dfi_parity_in),
+    .dfi_reset_n          (dfi_reset_n),
+    .dfi_dram_clk_disable (dfi_dram_clk_disable),
+    .dfi_wrdata_en        (dfi_wrdata_en),
+    .dfi_wrdata           (dfi_wrdata),
+    .dfi_wrdata_mask      (dfi_wrdata_mask),
+    .dfi_wrdata_cs        (dfi_wrdata_cs),
+    .dfi_rddata_en        (dfi_rddata_en),
+    .wd_sram_ren          (wd_sram_ren),
+    .wd_sram_raddr        (wd_sram_raddr),
+    .rd_sram_wen          (rd_sram_wen),
+    .rd_sram_waddr        (rd_sram_waddr),
+    .rd_sram_wdata        (rd_sram_wdata),
+    .cas_wr_fire          (cas_wr_fire),
+    .cas_wr_slot          (cas_wr_slot),
+    .dfi_sched_accept     (dfi_sched_accept),
+    .wr_busy              (wr_busy),
+    .wr_done              (wr_done),
+    .rd_busy              (rd_busy),
+    .rd_done              (rd_done)
   );
 
 endmodule : rmc_top
