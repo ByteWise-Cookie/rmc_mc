@@ -85,6 +85,11 @@ module rmc_mc_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
   output logic [RPTR_W-1:0]            rd_sram_waddr,
   output logic [LINE_BITS-1:0]         rd_sram_wdata,
 
+  // completion hooks -> CIF (via the adapter). A WR retires when its CAS launches (the WDB line is on
+  // its way to DRAM); the RD retire is driven off the RDB write (rd_sram_wen/waddr) in the adapter.
+  output logic                         cas_wr_fire,         // a WR CAS issued this cycle (slot0)
+  output logic [SLOT_W-1:0]            cas_wr_slot,         // its WD-SRAM slot (-> rob lookup)
+
   // status
   output logic                         dfi_sched_accept,
   output logic                         wr_busy, wr_done, rd_busy, rd_done
@@ -299,6 +304,9 @@ module rmc_mc_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
   // ========================================================================================================
   wire c0_is_wr = c0_valid & (c0_cmd == CMD_WR);
   wire c0_is_rd = c0_valid & (c0_cmd == CMD_RD);
+
+  assign cas_wr_fire = c0_is_wr;
+  assign cas_wr_slot = c0_slot;
 
   rmc_mc_dfi_top #(.G (G), .CA_W (CA_W), .PH_DATA_W (PH_DATA_W)) u_dfi (
     .mclk (mclk), .mrstn (mrstn),

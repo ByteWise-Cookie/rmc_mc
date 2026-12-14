@@ -78,6 +78,10 @@ module rmc_mc import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timing
   output logic [NCH-1:0][RPTR_W-1:0]            rd_sram_waddr,
   output logic [NCH-1:0][LINE_BITS-1:0]         rd_sram_wdata,
 
+  // completion hooks (per channel) -> adapter
+  output logic [NCH-1:0]                        cas_wr_fire,
+  output logic [NCH-1:0][SLOT_W-1:0]            cas_wr_slot,
+
   // status (per channel)
   output logic [NCH-1:0]                        dfi_sched_accept,
   output logic [NCH-1:0]                        wr_busy, wr_done, rd_busy, rd_done
@@ -106,6 +110,7 @@ module rmc_mc import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_timing
         .wd_sram_ren (wd_sram_ren[c]), .wd_sram_raddr (wd_sram_raddr[c]),
         .wd_sram_rdata (wd_sram_rdata[c]), .wd_sram_rmask (wd_sram_rmask[c]),
         .rd_sram_wen (rd_sram_wen[c]), .rd_sram_waddr (rd_sram_waddr[c]), .rd_sram_wdata (rd_sram_wdata[c]),
+        .cas_wr_fire (cas_wr_fire[c]), .cas_wr_slot (cas_wr_slot[c]),
         .dfi_sched_accept (dfi_sched_accept[c]),
         .wr_busy (wr_busy[c]), .wr_done (wr_done[c]), .rd_busy (rd_busy[c]), .rd_done (rd_done[c])
       );
