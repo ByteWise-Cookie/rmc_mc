@@ -42,6 +42,9 @@ shown as `DFLT`.
 the live `mclk` side only once `STATUS.quiesced`=1 (drain + idle). Commit asserted while
 not quiesced → `ERR.commit_while_busy`, no apply.
 `CTRL.gen` writable only while `STATUS.gen_locked`=0 (pre-`init_go`); locks after init.
+`CTRL` is one register — a write sets all its fields, so a write that pulses `init_go`
+or `commit` must also carry the intended `gen`/`global_en` value (or do read-modify-write);
+a bare `1<<12` would clobber `gen` to 0. `commit`/`init_go` are W1S and read back 0.
 
 ---
 
