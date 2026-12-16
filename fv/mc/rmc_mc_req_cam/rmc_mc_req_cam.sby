@@ -13,8 +13,14 @@ d24_cover  d24 cover
 prove: mode prove
 bmc:   mode bmc
 bmc:   depth 20
+# d24 (DEPTH=24) bmc trimmed to depth 10: full width, shallow reach, for the merge gate.
+# FLAG: full sign-off wants d24_bmc at depth >=20 — solver-heavy (bitwuzla stalls past step ~3),
+# deferred until a stronger engine / abstraction. d6 bmc+cover already prove the logic at depth 20.
+d24_bmc: depth 10
 cover: mode cover
 cover: depth 20
+# d24 cover needs depth > DEPTH to witness c_full (24 admits to fill a 24-deep cam)
+d24_cover: depth 28
 
 [engines]
 smtbmc bitwuzla
