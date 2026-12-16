@@ -16,9 +16,11 @@ module tb_cam import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; ;
   logic [SLOT_W-1:0] skid_slot;
   logic [TS_W-1:0] skid_ts;
   logic [DEPTH-1:0] cmpl_valid_i;
-  logic [DEPTH-1:0][BANKID_W-1:0] cmpl_bank_i;
   logic [DEPTH-1:0][LINE_W-1:0] cmpl_line_i;
   logic [DEPTH-1:0][TS_W-1:0] cmpl_ts_i;
+  // complement cross-ports (new): admit (R3) + issue (R2 / pulse-unstall)
+  logic cmpl_adm_valid_i; logic [LINE_W-1:0] cmpl_adm_line_i; logic [TS_W-1:0] cmpl_adm_ts_i; logic [PTR_W-1:0] cmpl_adm_ptr_i;
+  logic cmpl_issue_fire_i; logic [PTR_W-1:0] cmpl_issue_ptr_i;
   logic [NBANK-1:0] can_act, can_cas, can_pre;
   logic [NBG-1:0] bg_can_act, bg_can_cas;
   logic r_can_act, r_can_cas;
@@ -36,15 +38,21 @@ module tb_cam import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; ;
   logic [COL_W-1:0] cas_col; logic [ROB_W-1:0] cas_rob; logic [SLOT_W-1:0] cas_slot_o; logic [ROW_W-1:0] act_row_o;
   logic cam_full, cam_idle;
   // complement cam outputs (unused)
-  logic [DEPTH-1:0] cmpl_valid_o; logic [DEPTH-1:0][BANKID_W-1:0] cmpl_bank_o;
+  logic [DEPTH-1:0] cmpl_valid_o;
   logic [DEPTH-1:0][LINE_W-1:0] cmpl_line_o; logic [DEPTH-1:0][TS_W-1:0] cmpl_ts_o;
+  logic adm_valid_o; logic [LINE_W-1:0] adm_line_o; logic [TS_W-1:0] adm_ts_o; logic [PTR_W-1:0] adm_ptr_o;
+  logic iss_fire_o; logic [PTR_W-1:0] iss_ptr_o;
 
   rmc_mc_req_cam #(.DIR_IS_WRITE(1'b0), .DEPTH(DEPTH), .TS_W(TS_W)) dut (
     .mclk(mclk), .mrstn(mrstn),
     .skid_cam_valid(skid_valid), .cam_skid_ready(skid_ready), .skid_cam_line(skid_line),
     .skid_cam_rob_idx(skid_rob), .skid_cam_slot(skid_slot), .skid_cam_ts(skid_ts),
-    .cam_cmpl_valid(cmpl_valid_o), .cam_cmpl_bank_id(cmpl_bank_o), .cam_cmpl_line(cmpl_line_o), .cam_cmpl_ts(cmpl_ts_o),
-    .cmpl_cam_valid(cmpl_valid_i), .cmpl_cam_bank_id(cmpl_bank_i), .cmpl_cam_line(cmpl_line_i), .cmpl_cam_ts(cmpl_ts_i),
+    .cam_cmpl_valid(cmpl_valid_o), .cam_cmpl_line(cmpl_line_o), .cam_cmpl_ts(cmpl_ts_o),
+    .cam_cmpl_admit_valid(adm_valid_o), .cam_cmpl_admit_line(adm_line_o), .cam_cmpl_admit_ts(adm_ts_o), .cam_cmpl_admit_ptr(adm_ptr_o),
+    .cam_cmpl_issue_fire(iss_fire_o), .cam_cmpl_issue_ptr(iss_ptr_o),
+    .cmpl_cam_valid(cmpl_valid_i), .cmpl_cam_line(cmpl_line_i), .cmpl_cam_ts(cmpl_ts_i),
+    .cmpl_cam_admit_valid(cmpl_adm_valid_i), .cmpl_cam_admit_line(cmpl_adm_line_i), .cmpl_cam_admit_ts(cmpl_adm_ts_i), .cmpl_cam_admit_ptr(cmpl_adm_ptr_i),
+    .cmpl_cam_issue_fire(cmpl_issue_fire_i), .cmpl_cam_issue_ptr(cmpl_issue_ptr_i),
     .sb_cam_can_act(can_act), .sb_cam_can_cas(can_cas), .sb_cam_can_pre(can_pre),
     .bgsb_cam_can_act(bg_can_act), .bgsb_cam_can_cas(bg_can_cas), .rsb_cam_can_act(r_can_act), .rsb_cam_can_cas(r_can_cas),
     .sched_cam_open_row(open_row), .sched_cam_open_row_valid(open_valid),
@@ -75,11 +83,13 @@ module tb_cam import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; ;
   task push(input int bank, input int row, input int col, input int rob, input int slot, input int ts);
     skid_line = mkline(bank,row,col); skid_rob=rob[ROB_W-1:0]; skid_slot=slot[SLOT_W-1:0]; skid_ts=ts[TS_W-1:0];
     skid_valid=1; step; skid_valid=0;
+    step;   // follow-pointer patch: entry becomes eligible one cycle after admit (seed-high until patched)
   endtask
 
   initial begin
     skid_valid=0; skid_line=0; skid_rob=0; skid_slot=0; skid_ts=0;
-    cmpl_valid_i='0; cmpl_bank_i='0; cmpl_line_i='0; cmpl_ts_i='0;
+    cmpl_valid_i='0; cmpl_line_i='0; cmpl_ts_i='0;
+    cmpl_adm_valid_i=0; cmpl_adm_line_i=0; cmpl_adm_ts_i=0; cmpl_adm_ptr_i=0; cmpl_issue_fire_i=0; cmpl_issue_ptr_i=0;
     can_act='1; can_cas='1; can_pre='1; bg_can_act='1; bg_can_cas='1; r_can_act=1; r_can_cas=1;
     open_row='0; open_valid='0; bcast_valid=0; bcast_bank=0; bcast_row=0; maint='0;
     issue_fire=0; issue_ptr=0;
@@ -115,6 +125,20 @@ module tb_cam import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; ;
     // entry 0 was the first pushed (row-hit); free it
     issue_fire=1; issue_ptr=0; step; issue_fire=0; #1;
     chk(cas_pending[0]==0 || !win_cas[0], "row-hit entry cleared after issue");
+
+    $display("[6] cross-direction hazard: stall on older complement op, unstall on its issue");
+    mrstn=0; step; step; mrstn=1; step;                 // isolate: clear cam
+    open_valid='0; cmpl_valid_i='0;
+    open_valid[10]=1; open_row[10]=ROW_W'('h55);        // bank10 open at 0x55 (so our entry is a row-hit)
+    cmpl_valid_i[3]=1;                                  // OLDER same-line op resident in the complement, slot 3
+    cmpl_line_i[3]=mkline(10,'h55,'h7); cmpl_ts_i[3]=TS_W'('d50);
+    push(10,'h55,'h7,'d1,'d2,'d200);                    // our read, younger (ts200), same line
+    step;                                               // follow-pointer patch applies the search result
+    #1 chk(~|win_cas, "stalled: no CAS winner while older complement op resident");
+    chk(cas_pending[10]==1, "page-hit still recorded (stall gates readiness, not page_hit)");
+    cmpl_valid_i[3]=0; cmpl_issue_fire_i=1; cmpl_issue_ptr_i=PTR_W'(3);   // complement issues the blocker
+    step; cmpl_issue_fire_i=0;
+    #1 chk(|win_cas, "unstalled: CAS winner after complement issues the blocker");
 
     if (errs==0) $display("TB_CAM: PASS");
     else         $display("TB_CAM: FAIL (%0d)", errs);

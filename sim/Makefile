@@ -15,12 +15,13 @@ SRC_dficmd    := $(DFI)/rmc_mc_dfi_cmd.sv
 SRC_packer    := $(MC)/rmc_mc_rank_d_abr.sv
 SRC_sched     := $(MC)/rmc_mc_req_sched.sv
 SRC_cam       := $(MC)/rmc_mc_req_cam.sv
+SRC_csr       := $(RTL)/csr/rmc_apb_csr.sv
 SRC_chan      := $(wildcard $(MC)/*.sv) $(wildcard $(DFI)/*.sv) $(wildcard $(UTILS)/*.sv) dram_dfi_bhv.sv
 SRC_top       := $(wildcard $(MC)/*.sv) $(wildcard $(DFI)/*.sv) $(wildcard $(UTILS)/*.sv) \
                  $(foreach d,$(CIF),$(wildcard $(d)/*.sv)) $(RTL)/rmc_top.sv
 SRC_dram      := $(SRC_top) dram_dfi_bhv.sv
 
-BLOCKS := bank timingfab dficmd packer sched cam chan top dram
+BLOCKS := bank timingfab dficmd packer sched cam csr chan top dram
 
 .PHONY: all $(BLOCKS) clean
 all: $(BLOCKS)
