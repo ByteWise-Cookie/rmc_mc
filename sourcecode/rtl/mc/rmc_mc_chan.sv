@@ -117,9 +117,13 @@ module rmc_mc_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
 
   // cam complement pairing (rd<->wr cross-direction hazard)
   logic [NRK-1:0][1:0][DEPTH-1:0]               cmpl_valid;
-  logic [NRK-1:0][1:0][DEPTH-1:0][BANKID_W-1:0] cmpl_bank_id;
   logic [NRK-1:0][1:0][DEPTH-1:0][LINE_W-1:0]   cmpl_line;
   logic [NRK-1:0][1:0][DEPTH-1:0][TS_W-1:0]     cmpl_ts;
+  // cross-admit (R3): each cam's intake, read by its complement the same cycle
+  logic [NRK-1:0][1:0]                          cm_adm_valid;
+  logic [NRK-1:0][1:0][LINE_W-1:0]              cm_adm_line;
+  logic [NRK-1:0][1:0][TS_W-1:0]                cm_adm_ts;
+  logic [NRK-1:0][1:0][$clog2(DEPTH)-1:0]       cm_adm_ptr;
 
   // ---- sched outputs ----
   logic [NRK-1:0]            s_cas_valid, s_cas_is_wr, s_cas_ap, s_act_valid, s_pre_valid;
@@ -198,9 +202,14 @@ module rmc_mc_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
         .skid_cam_slot             (rd_skid_slot[r]),
         .skid_cam_ts               (rd_skid_ts[r]),
         .cmpl_cam_valid            (cmpl_valid[r][1]),
-        .cmpl_cam_bank_id          (cmpl_bank_id[r][1]),
         .cmpl_cam_line             (cmpl_line[r][1]),
         .cmpl_cam_ts               (cmpl_ts[r][1]),
+        .cmpl_cam_admit_valid      (cm_adm_valid[r][1]),
+        .cmpl_cam_admit_line       (cm_adm_line[r][1]),
+        .cmpl_cam_admit_ts         (cm_adm_ts[r][1]),
+        .cmpl_cam_admit_ptr        (cm_adm_ptr[r][1]),
+        .cmpl_cam_issue_fire       (s_wr_issue_fire[r]),
+        .cmpl_cam_issue_ptr        (s_wr_issue_ptr[r]),
         .sb_cam_can_act            (tf_can_act[r]),
         .sb_cam_can_cas            (tf_can_cas_rd[r] & ~bk_cas_hold[r]),
         .sb_cam_can_pre            (tf_can_pre[r]),
@@ -220,9 +229,14 @@ module rmc_mc_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
         // outputs
         .cam_skid_ready            (rd_cam_ready[r]),
         .cam_cmpl_valid            (cmpl_valid[r][0]),
-        .cam_cmpl_bank_id          (cmpl_bank_id[r][0]),
         .cam_cmpl_line             (cmpl_line[r][0]),
         .cam_cmpl_ts               (cmpl_ts[r][0]),
+        .cam_cmpl_admit_valid      (cm_adm_valid[r][0]),
+        .cam_cmpl_admit_line       (cm_adm_line[r][0]),
+        .cam_cmpl_admit_ts         (cm_adm_ts[r][0]),
+        .cam_cmpl_admit_ptr        (cm_adm_ptr[r][0]),
+        .cam_cmpl_issue_fire       (),
+        .cam_cmpl_issue_ptr        (),
         .cam_sched_cas_ready       (),
         .cam_sched_act_ready       (),
         .cam_sched_win_cas         (cm_win_cas[r][0]),
@@ -256,9 +270,14 @@ module rmc_mc_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
         .skid_cam_slot             (wr_skid_slot[r]),
         .skid_cam_ts               (wr_skid_ts[r]),
         .cmpl_cam_valid            (cmpl_valid[r][0]),
-        .cmpl_cam_bank_id          (cmpl_bank_id[r][0]),
         .cmpl_cam_line             (cmpl_line[r][0]),
         .cmpl_cam_ts               (cmpl_ts[r][0]),
+        .cmpl_cam_admit_valid      (cm_adm_valid[r][0]),
+        .cmpl_cam_admit_line       (cm_adm_line[r][0]),
+        .cmpl_cam_admit_ts         (cm_adm_ts[r][0]),
+        .cmpl_cam_admit_ptr        (cm_adm_ptr[r][0]),
+        .cmpl_cam_issue_fire       (s_rd_issue_fire[r]),
+        .cmpl_cam_issue_ptr        (s_rd_issue_ptr[r]),
         .sb_cam_can_act            (tf_can_act[r]),
         .sb_cam_can_cas            (tf_can_cas_wr[r] & ~bk_cas_hold[r]),
         .sb_cam_can_pre            (tf_can_pre[r]),
@@ -278,9 +297,14 @@ module rmc_mc_chan import rmc_cfg_pkg::*; import rmc_cmd_pkg::*; import rmc_mc_t
         // outputs
         .cam_skid_ready            (wr_cam_ready[r]),
         .cam_cmpl_valid            (cmpl_valid[r][1]),
-        .cam_cmpl_bank_id          (cmpl_bank_id[r][1]),
         .cam_cmpl_line             (cmpl_line[r][1]),
         .cam_cmpl_ts               (cmpl_ts[r][1]),
+        .cam_cmpl_admit_valid      (cm_adm_valid[r][1]),
+        .cam_cmpl_admit_line       (cm_adm_line[r][1]),
+        .cam_cmpl_admit_ts         (cm_adm_ts[r][1]),
+        .cam_cmpl_admit_ptr        (cm_adm_ptr[r][1]),
+        .cam_cmpl_issue_fire       (),
+        .cam_cmpl_issue_ptr        (),
         .cam_sched_cas_ready       (),
         .cam_sched_act_ready       (),
         .cam_sched_win_cas         (cm_win_cas[r][1]),
